@@ -44,13 +44,7 @@ interface StatesUpdates {
   c: Record<string, EntityDiff>;
 }
 
-function processEvent(
-  store: Store<HassEntityStates>,
-  updates: StatesUpdates,
-  replace: boolean,
-) {
-  const state = replace ? {} : { ...store.state };
-
+function applyUpdates(state: HassEntityStates, updates: StatesUpdates) {
   if (updates.a) {
     for (const entityId in updates.a) {
       const newState = updates.a[entityId];
@@ -127,8 +121,6 @@ function processEvent(
       state[entityId] = entityState;
     }
   }
-
-  store.setState(state, true);
 }
 
 const subscribeUpdates = async (
@@ -136,8 +128,16 @@ const subscribeUpdates = async (
   store: Store<HassEntityStates>,
 ) => {
   let replace = true;
+  // Messages that arrive in one websocket frame are applied to one copy of
+  // the states and published once.
+  let pending: HassEntityStates | undefined;
   const markReplace = () => {
     replace = true;
+  };
+  const flush = () => {
+    const state = pending!;
+    pending = undefined;
+    store.setState(state, true);
   };
 
   conn.addEventListener("ready", markReplace);
@@ -145,8 +145,12 @@ const subscribeUpdates = async (
   try {
     const unsub = await conn.subscribeMessage<StatesUpdates>(
       (ev) => {
-        processEvent(store, ev, replace);
-        replace = false;
+        if (!pending) {
+          pending = replace ? {} : { ...store.state };
+          replace = false;
+          Promise.resolve().then(flush);
+        }
+        applyUpdates(pending, ev);
       },
       {
         type: "subscribe_entities",

@@ -174,6 +174,33 @@ describe("subscribeEntityStates", () => {
     });
   });
 
+  it("should publish messages from the same task as one update", async () => {
+    const updates: unknown[] = [];
+    subscribeEntityStates(conn, (entities) => updates.push(entities));
+
+    conn.mockEvent("subscribe_entities", {
+      a: {
+        [MOCK_LIGHT.entity_id]: modernEntity(MOCK_LIGHT.entity_id, "on", 1),
+        [MOCK_SWITCH.entity_id]: modernEntity(MOCK_SWITCH.entity_id, "off", 2),
+      },
+    });
+    conn.mockEvent("subscribe_entities", {
+      c: { [MOCK_LIGHT.entity_id]: { "+": { s: "off", lc: 3 } } },
+    });
+    conn.mockEvent("subscribe_entities", {
+      c: { [MOCK_SWITCH.entity_id]: { "+": { s: "on", lc: 4 } } },
+    });
+
+    await Promise.resolve();
+
+    assert.deepStrictEqual(updates, [
+      {
+        [MOCK_LIGHT.entity_id]: modernState(MOCK_LIGHT.entity_id, "off", 3),
+        [MOCK_SWITCH.entity_id]: modernState(MOCK_SWITCH.entity_id, "on", 4),
+      },
+    ]);
+  });
+
   it("should replace state from full snapshot after reconnect", async () => {
     subscribeEntityStates(conn, awaitableEvent.set);
 
