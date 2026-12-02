@@ -1,6 +1,6 @@
 import * as assert from "assert";
 
-import { subscribeEntityStates } from "../dist/states.js";
+import { entityStatesColl, subscribeEntityStates } from "../dist/states.js";
 import { MockConnection, AwaitableEvent } from "./util.ts";
 
 const MOCK_LIGHT = {
@@ -174,9 +174,30 @@ describe("subscribeEntityStates", () => {
     });
   });
 
-  it("should publish messages from the same task as one update", async () => {
+  it("should publish every message by default", () => {
     const updates: unknown[] = [];
     subscribeEntityStates(conn, (entities) => updates.push(entities));
+
+    conn.mockEvent("subscribe_entities", {
+      a: {
+        [MOCK_LIGHT.entity_id]: modernEntity(MOCK_LIGHT.entity_id, "on", 1),
+      },
+    });
+    conn.mockEvent("subscribe_entities", {
+      c: { [MOCK_LIGHT.entity_id]: { "+": { s: "off", lc: 2 } } },
+    });
+
+    assert.deepStrictEqual(updates, [
+      { [MOCK_LIGHT.entity_id]: modernState(MOCK_LIGHT.entity_id, "on", 1) },
+      { [MOCK_LIGHT.entity_id]: modernState(MOCK_LIGHT.entity_id, "off", 2) },
+    ]);
+  });
+
+  it("should publish messages from the same task as one update when batching", async () => {
+    const updates: unknown[] = [];
+    subscribeEntityStates(conn, (entities) => updates.push(entities), {
+      batchUpdates: true,
+    });
 
     conn.mockEvent("subscribe_entities", {
       a: {
@@ -199,6 +220,28 @@ describe("subscribeEntityStates", () => {
         [MOCK_SWITCH.entity_id]: modernState(MOCK_SWITCH.entity_id, "on", 4),
       },
     ]);
+  });
+
+  it("should update the store state before batched subscribers are called", async () => {
+    const updates: unknown[] = [];
+    subscribeEntityStates(conn, (entities) => updates.push(entities), {
+      batchUpdates: true,
+    });
+
+    conn.mockEvent("subscribe_entities", {
+      a: {
+        [MOCK_LIGHT.entity_id]: modernEntity(MOCK_LIGHT.entity_id, "on", 1),
+      },
+    });
+
+    assert.deepStrictEqual(entityStatesColl(conn).state, {
+      [MOCK_LIGHT.entity_id]: modernState(MOCK_LIGHT.entity_id, "on", 1),
+    });
+    assert.strictEqual(updates.length, 0);
+
+    await Promise.resolve();
+
+    assert.strictEqual(updates.length, 1);
   });
 
   it("should replace state from full snapshot after reconnect", async () => {

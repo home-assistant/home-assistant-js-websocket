@@ -123,13 +123,23 @@ function applyUpdates(state: HassEntityStates, updates: StatesUpdates) {
   }
 }
 
+export type EntityStatesCollectionOptions = {
+  /**
+   * Apply all messages that arrive in one websocket frame to one copy of the
+   * states and call subscribers once per frame. Subscribers then miss a change
+   * that is undone within the frame. The store state is still updated for
+   * every message, in place until the frame is published. Applies when the
+   * collection is created.
+   */
+  batchUpdates?: boolean;
+};
+
 const subscribeUpdates = async (
   conn: Connection,
   store: Store<HassEntityStates>,
+  batchUpdates: boolean,
 ) => {
   let replace = true;
-  // Messages that arrive in one websocket frame are applied to one copy of
-  // the states and published once.
   let pending: HassEntityStates | undefined;
   const markReplace = () => {
     replace = true;
@@ -148,9 +158,15 @@ const subscribeUpdates = async (
         if (!pending) {
           pending = replace ? {} : { ...store.state };
           replace = false;
-          Promise.resolve().then(flush);
+          if (batchUpdates) {
+            store.setState(pending, true, false);
+            Promise.resolve().then(flush);
+          }
         }
         applyUpdates(pending, ev);
+        if (!batchUpdates) {
+          flush();
+        }
       },
       {
         type: "subscribe_entities",
@@ -205,9 +221,14 @@ const legacySubscribeUpdates = (
     "state_changed",
   );
 
-export const entityStatesColl = (conn: Connection) =>
+export const entityStatesColl = (
+  conn: Connection,
+  options?: EntityStatesCollectionOptions,
+) =>
   atLeastHaVersion(conn.haVersion, 2022, 4, 0)
-    ? getCollection(conn, "_ent", undefined, subscribeUpdates)
+    ? getCollection<HassEntityStates>(conn, "_ent", undefined, (conn, store) =>
+        subscribeUpdates(conn, store, options?.batchUpdates ?? false),
+      )
     : getCollection(
         conn,
         "_ent",
@@ -218,7 +239,8 @@ export const entityStatesColl = (conn: Connection) =>
 export const subscribeEntityStates = (
   conn: Connection,
   onChange: (state: HassEntityStates) => void,
-): UnsubscribeFunc => entityStatesColl(conn).subscribe(onChange);
+  options?: EntityStatesCollectionOptions,
+): UnsubscribeFunc => entityStatesColl(conn, options).subscribe(onChange);
 
 /** @deprecated Use entityStatesColl */
 export const entitiesColl = entityStatesColl;
