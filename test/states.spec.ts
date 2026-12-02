@@ -244,6 +244,24 @@ describe("subscribeEntityStates", () => {
     assert.strictEqual(updates.length, 1);
   });
 
+  it("should not restore states torn down during a batch", async () => {
+    const unsubscribe = subscribeEntityStates(conn, () => undefined, {
+      batchUpdates: true,
+    });
+    unsubscribe();
+
+    conn.mockEvent("subscribe_entities", {
+      a: {
+        [MOCK_LIGHT.entity_id]: modernEntity(MOCK_LIGHT.entity_id, "on", 1),
+      },
+    });
+    conn.fireEvent("disconnected");
+
+    await Promise.resolve();
+
+    assert.strictEqual(entityStatesColl(conn).state, undefined);
+  });
+
   it("should replace state from full snapshot after reconnect", async () => {
     subscribeEntityStates(conn, awaitableEvent.set);
 

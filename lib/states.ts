@@ -147,7 +147,10 @@ const subscribeUpdates = async (
   const flush = () => {
     const state = pending!;
     pending = undefined;
-    store.setState(state, true);
+    // The collection was torn down meanwhile: don't bring the old states back.
+    if (store.state === state) {
+      store.setState(state, true);
+    }
   };
 
   conn.addEventListener("ready", markReplace);
@@ -158,8 +161,8 @@ const subscribeUpdates = async (
         if (!pending) {
           pending = replace ? {} : { ...store.state };
           replace = false;
+          store.setState(pending, true, false);
           if (batchUpdates) {
-            store.setState(pending, true, false);
             Promise.resolve().then(flush);
           }
         }
