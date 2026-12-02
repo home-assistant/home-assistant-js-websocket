@@ -125,11 +125,11 @@ function applyUpdates(state: HassEntityStates, updates: StatesUpdates) {
 
 export type EntityStatesCollectionOptions = {
   /**
-   * Apply all messages that arrive in one websocket frame to one copy of the
-   * states and call subscribers once per frame. Subscribers then miss a change
-   * that is undone within the frame. The store state is still updated for
-   * every message, in place until the frame is published. Applies when the
-   * collection is created.
+   * Apply all messages handled before the next microtask (in browsers, one
+   * websocket frame) to one copy of the states and call subscribers once for
+   * them. Subscribers then miss a change that is undone within that batch. The
+   * store state is still updated for every message, in place until the batch
+   * is published. Applies when the collection is created.
    */
   batchUpdates?: boolean;
 };
@@ -158,18 +158,20 @@ const subscribeUpdates = async (
   try {
     const unsub = await conn.subscribeMessage<StatesUpdates>(
       (ev) => {
+        if (!batchUpdates) {
+          const state = replace ? {} : { ...store.state };
+          applyUpdates(state, ev);
+          replace = false;
+          store.setState(state, true);
+          return;
+        }
         if (!pending) {
           pending = replace ? {} : { ...store.state };
           replace = false;
           store.setState(pending, true, false);
-          if (batchUpdates) {
-            Promise.resolve().then(flush);
-          }
+          Promise.resolve().then(flush);
         }
         applyUpdates(pending, ev);
-        if (!batchUpdates) {
-          flush();
-        }
       },
       {
         type: "subscribe_entities",
@@ -224,20 +226,41 @@ const legacySubscribeUpdates = (
     "state_changed",
   );
 
+const createdWithBatchUpdates = new WeakMap<object, boolean>();
+
 export const entityStatesColl = (
   conn: Connection,
   options?: EntityStatesCollectionOptions,
-) =>
-  atLeastHaVersion(conn.haVersion, 2022, 4, 0)
-    ? getCollection<HassEntityStates>(conn, "_ent", undefined, (conn, store) =>
-        subscribeUpdates(conn, store, options?.batchUpdates ?? false),
-      )
-    : getCollection(
-        conn,
-        "_ent",
-        legacyFetchEntityStates,
-        legacySubscribeUpdates,
-      );
+) => {
+  if (!atLeastHaVersion(conn.haVersion, 2022, 4, 0)) {
+    return getCollection(
+      conn,
+      "_ent",
+      legacyFetchEntityStates,
+      legacySubscribeUpdates,
+    );
+  }
+  const batchUpdates = options?.batchUpdates ?? false;
+  const exists = "_ent" in conn;
+  const coll = getCollection<HassEntityStates>(
+    conn,
+    "_ent",
+    undefined,
+    (conn, store) => subscribeUpdates(conn, store, batchUpdates),
+  );
+  if (!exists) {
+    createdWithBatchUpdates.set(coll, batchUpdates);
+  } else if (
+    options?.batchUpdates !== undefined &&
+    createdWithBatchUpdates.has(coll) &&
+    createdWithBatchUpdates.get(coll) !== batchUpdates
+  ) {
+    console.warn(
+      `Entity states collection already exists with batchUpdates: ${createdWithBatchUpdates.get(coll)}, ignoring batchUpdates: ${batchUpdates}`,
+    );
+  }
+  return coll;
+};
 
 export const subscribeEntityStates = (
   conn: Connection,

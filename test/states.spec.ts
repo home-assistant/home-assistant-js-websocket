@@ -262,6 +262,51 @@ describe("subscribeEntityStates", () => {
     assert.strictEqual(entityStatesColl(conn).state, undefined);
   });
 
+  it("should not apply a later snapshot on top of a message that failed", () => {
+    const updates: unknown[] = [];
+    subscribeEntityStates(conn, (entities) => updates.push(entities));
+
+    conn.mockEvent("subscribe_entities", {
+      a: {
+        [MOCK_LIGHT.entity_id]: modernEntity(MOCK_LIGHT.entity_id, "on", 1),
+        [MOCK_SWITCH.entity_id]: modernEntity(MOCK_SWITCH.entity_id, "off", 1),
+      },
+    });
+    assert.throws(() =>
+      conn.mockEvent("subscribe_entities", {
+        c: { [MOCK_LIGHT.entity_id]: { "-": { a: 5 } } },
+      }),
+    );
+    conn.fireEvent("ready");
+    conn.mockEvent("subscribe_entities", {
+      a: {
+        [MOCK_LIGHT.entity_id]: modernEntity(MOCK_LIGHT.entity_id, "on", 2),
+      },
+    });
+
+    assert.deepStrictEqual(updates[updates.length - 1], {
+      [MOCK_LIGHT.entity_id]: modernState(MOCK_LIGHT.entity_id, "on", 2),
+    });
+  });
+
+  it("should warn when batchUpdates does not match the existing collection", () => {
+    const warn = console.warn;
+    const warnings: unknown[][] = [];
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args);
+    };
+    try {
+      entityStatesColl(conn, { batchUpdates: true });
+      entityStatesColl(conn);
+      entityStatesColl(conn, { batchUpdates: true });
+      assert.strictEqual(warnings.length, 0);
+      entityStatesColl(conn, { batchUpdates: false });
+      assert.strictEqual(warnings.length, 1);
+    } finally {
+      console.warn = warn;
+    }
+  });
+
   it("should replace state from full snapshot after reconnect", async () => {
     subscribeEntityStates(conn, awaitableEvent.set);
 
