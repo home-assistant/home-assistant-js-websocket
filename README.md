@@ -231,6 +231,28 @@ await coll.refresh();
 coll.subscribe((states) => console.log(states));
 ```
 
+To subscribe to a single entity without receiving updates for unrelated entities, use `subscribeEntityState`. It shares the same underlying subscription as `entityStatesColl` and calls your callback with `undefined` if the entity does not exist or is removed.
+
+```javascript
+import { subscribeEntityState } from "home-assistant-js-websocket";
+
+const unsub = subscribeEntityState(conn, "light.kitchen", (state) => {
+  console.log("Kitchen light state:", state);
+});
+```
+
+To receive the full state map alongside the set of entity IDs that changed in each update (`ReadonlySet<string>`), use `subscribeEntityStatesDelta`. Full snapshots (initial load, reconnect, or refresh) include all entity IDs in the snapshot plus any removed entity IDs.
+
+```javascript
+import { subscribeEntityStatesDelta } from "home-assistant-js-websocket";
+
+const unsub = subscribeEntityStatesDelta(conn, (states, changedIds) => {
+  for (const entityId of changedIds) {
+    console.log(entityId, states[entityId]);
+  }
+});
+```
+
 ### Config
 
 You can subscribe to the config of Home Assistant. Config can change when either a component gets loaded.
