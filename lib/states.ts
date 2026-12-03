@@ -44,13 +44,7 @@ interface StatesUpdates {
   c: Record<string, EntityDiff>;
 }
 
-function processEvent(
-  store: Store<HassEntityStates>,
-  updates: StatesUpdates,
-  replace: boolean,
-) {
-  const state = replace ? {} : { ...store.state };
-
+function applyUpdates(state: HassEntityStates, updates: StatesUpdates) {
   if (updates.a) {
     for (const entityId in updates.a) {
       const newState = updates.a[entityId];
@@ -127,26 +121,134 @@ function processEvent(
       state[entityId] = entityState;
     }
   }
-
-  store.setState(state, true);
 }
+
+export type EntityStatesCollectionOptions = {
+  /**
+   * Minimum interval in ms between subscriber notifications, or a getter
+   * returning it. `0` batches same-task messages into one microtask; `Infinity`
+   * holds notifications until `flushEntityStates` is called or a later message
+   * sees a finite interval. `coll.state` still updates on every message.
+   * Applies on Home Assistant 2022.4+ when the collection is created.
+   */
+  throttleMs?: number | (() => number);
+};
+
+const flushers = new WeakMap<Connection, () => void>();
+
+export const flushEntityStates = (conn: Connection): void => {
+  flushers.get(conn)?.();
+};
 
 const subscribeUpdates = async (
   conn: Connection,
   store: Store<HassEntityStates>,
+  throttleMs?: number | (() => number),
 ) => {
   let replace = true;
+  let pending: HassEntityStates | undefined;
+  let timer: number | undefined;
+  let timerDueAt = 0;
+  let microtask: HassEntityStates | undefined;
+  let lastPublishAt = -Infinity;
+
+  const resetPending = () => {
+    clearTimeout(timer);
+    timer = undefined;
+    microtask = undefined;
+    pending = undefined;
+  };
+
+  const flush = () => {
+    const state = pending;
+    resetPending();
+    // The collection was torn down meanwhile: don't bring the old states back.
+    if (!state || store.state !== state) return;
+    lastPublishAt = Date.now();
+    store.setState(state, true);
+  };
+
+  const onTimer = () => {
+    timer = undefined;
+    if (!pending) return;
+    if (typeof throttleMs === "function") {
+      const delay = throttleMs();
+      if (delay === Infinity) return;
+      const elapsed = Date.now() - lastPublishAt;
+      if (delay > 0 && elapsed >= 0 && elapsed < delay) {
+        timerDueAt = lastPublishAt + delay;
+        timer = setTimeout(onTimer, delay - elapsed);
+        return;
+      }
+    }
+    flush();
+  };
+
+  const scheduleMicrotask = (state: HassEntityStates) => {
+    clearTimeout(timer);
+    timer = undefined;
+    if (microtask === state) return;
+    microtask = state;
+    Promise.resolve().then(() => {
+      if (microtask === state) flush();
+    });
+  };
+
   const markReplace = () => {
     replace = true;
+    resetPending();
+  };
+
+  const cleanup = () => {
+    resetPending();
+    conn.removeEventListener("ready", markReplace);
+    if (flushers.get(conn) === flush) flushers.delete(conn);
   };
 
   conn.addEventListener("ready", markReplace);
+  if (throttleMs !== undefined) flushers.set(conn, flush);
 
   try {
     const unsub = await conn.subscribeMessage<StatesUpdates>(
       (ev) => {
-        processEvent(store, ev, replace);
-        replace = false;
+        if (throttleMs === undefined) {
+          const state = replace ? {} : { ...store.state };
+          applyUpdates(state, ev);
+          replace = false;
+          store.setState(state, true);
+          return;
+        }
+
+        const isReplace = replace;
+        const next = pending ?? (isReplace ? {} : { ...store.state });
+        applyUpdates(next, ev);
+        if (!pending) {
+          pending = next;
+          replace = false;
+          store.setState(pending, true, false);
+        }
+
+        if (isReplace) {
+          scheduleMicrotask(pending);
+          return;
+        }
+
+        const delay =
+          typeof throttleMs === "function" ? throttleMs() : throttleMs;
+        const elapsed = Date.now() - lastPublishAt;
+        if (delay === Infinity) {
+          clearTimeout(timer);
+          timer = undefined;
+        } else if (!(delay > 0) || elapsed < 0 || elapsed >= delay) {
+          scheduleMicrotask(pending);
+        } else if (
+          microtask === undefined &&
+          (timer === undefined || lastPublishAt + delay < timerDueAt)
+        ) {
+          clearTimeout(timer);
+          timerDueAt = lastPublishAt + delay;
+          timer = setTimeout(onTimer, delay - elapsed);
+        }
       },
       {
         type: "subscribe_entities",
@@ -154,11 +256,11 @@ const subscribeUpdates = async (
     );
 
     return () => {
-      conn.removeEventListener("ready", markReplace);
+      cleanup();
       void unsub();
     };
   } catch (err) {
-    conn.removeEventListener("ready", markReplace);
+    cleanup();
     throw err;
   }
 };
@@ -201,20 +303,50 @@ const legacySubscribeUpdates = (
     "state_changed",
   );
 
-export const entityStatesColl = (conn: Connection) =>
-  atLeastHaVersion(conn.haVersion, 2022, 4, 0)
-    ? getCollection(conn, "_ent", undefined, subscribeUpdates)
-    : getCollection(
-        conn,
-        "_ent",
-        legacyFetchEntityStates,
-        legacySubscribeUpdates,
-      );
+const createdWithThrottleMs = new WeakMap<
+  object,
+  EntityStatesCollectionOptions["throttleMs"]
+>();
+
+export const entityStatesColl = (
+  conn: Connection,
+  options?: EntityStatesCollectionOptions,
+) => {
+  if (!atLeastHaVersion(conn.haVersion, 2022, 4, 0)) {
+    return getCollection(
+      conn,
+      "_ent",
+      legacyFetchEntityStates,
+      legacySubscribeUpdates,
+    );
+  }
+  const throttleMs = options?.throttleMs;
+  const exists = "_ent" in conn;
+  const coll = getCollection<HassEntityStates>(
+    conn,
+    "_ent",
+    undefined,
+    (conn, store) => subscribeUpdates(conn, store, throttleMs),
+  );
+  if (!exists) {
+    createdWithThrottleMs.set(coll, throttleMs);
+  } else if (
+    throttleMs !== undefined &&
+    createdWithThrottleMs.has(coll) &&
+    createdWithThrottleMs.get(coll) !== throttleMs
+  ) {
+    console.warn(
+      "Entity states collection already exists with a different throttleMs option, ignoring new throttleMs",
+    );
+  }
+  return coll;
+};
 
 export const subscribeEntityStates = (
   conn: Connection,
   onChange: (state: HassEntityStates) => void,
-): UnsubscribeFunc => entityStatesColl(conn).subscribe(onChange);
+  options?: EntityStatesCollectionOptions,
+): UnsubscribeFunc => entityStatesColl(conn, options).subscribe(onChange);
 
 /** @deprecated Use entityStatesColl */
 export const entitiesColl = entityStatesColl;

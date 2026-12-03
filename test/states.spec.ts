@@ -1,6 +1,10 @@
 import * as assert from "assert";
 
-import { subscribeEntityStates } from "../dist/states.js";
+import {
+  entityStatesColl,
+  flushEntityStates,
+  subscribeEntityStates,
+} from "../dist/states.js";
 import { MockConnection, AwaitableEvent } from "./util.ts";
 
 const MOCK_LIGHT = {
@@ -201,6 +205,214 @@ describe("subscribeEntityStates", () => {
 
     assert.deepStrictEqual(entities, {
       [MOCK_LIGHT.entity_id]: modernState(MOCK_LIGHT.entity_id, "on", 3),
+    });
+  });
+
+  const addLight = (s: string, lc: number, extra?: Record<string, any>) =>
+    conn.mockEvent("subscribe_entities", {
+      a: {
+        [MOCK_LIGHT.entity_id]: modernEntity(MOCK_LIGHT.entity_id, s, lc),
+        ...extra,
+      },
+    });
+  const changeLight = (s: string, lc: number) =>
+    conn.mockEvent("subscribe_entities", {
+      c: { [MOCK_LIGHT.entity_id]: { "+": { s, lc } } },
+    });
+
+  it("should publish every message by default", () => {
+    const updates: unknown[] = [];
+    subscribeEntityStates(conn, (entities) => updates.push(entities));
+    addLight("on", 1);
+    changeLight("off", 2);
+
+    assert.deepStrictEqual(updates, [
+      { [MOCK_LIGHT.entity_id]: modernState(MOCK_LIGHT.entity_id, "on", 1) },
+      { [MOCK_LIGHT.entity_id]: modernState(MOCK_LIGHT.entity_id, "off", 2) },
+    ]);
+  });
+
+  describe("throttling", () => {
+    let now = 1000;
+    let nextId = 0;
+    let timers = new Map<number, { fn: () => void; at: number }>();
+    const real = {
+      now: Date.now,
+      setTimeout: globalThis.setTimeout,
+      clearTimeout: globalThis.clearTimeout,
+    };
+
+    const advance = (ms: number) => {
+      const until = now + ms;
+      for (;;) {
+        const due = [...timers]
+          .filter(([, t]) => t.at <= until)
+          .sort(([aId, a], [bId, b]) => a.at - b.at || aId - bId)[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        now = due[1].at;
+        due[1].fn();
+      }
+      now = until;
+    };
+
+    beforeEach(() => {
+      now = 1000;
+      nextId = 0;
+      timers = new Map();
+      Date.now = () => now;
+      (globalThis as any).setTimeout = (fn: () => void, ms = 0) => {
+        timers.set(++nextId, { fn, at: now + ms });
+        return nextId;
+      };
+      (globalThis as any).clearTimeout = (id: number) => timers.delete(id);
+    });
+
+    afterEach(() => {
+      Date.now = real.now;
+      globalThis.setTimeout = real.setTimeout;
+      globalThis.clearTimeout = real.clearTimeout;
+    });
+
+    it("should batch same-task messages when throttleMs is 0 and keep coll.state fresh", async () => {
+      const updates: unknown[] = [];
+      subscribeEntityStates(conn, (s) => updates.push(s), { throttleMs: 0 });
+      addLight("on", 1);
+      changeLight("off", 2);
+
+      const expected = {
+        [MOCK_LIGHT.entity_id]: modernState(MOCK_LIGHT.entity_id, "off", 2),
+      };
+      assert.strictEqual(updates.length, 0);
+      assert.deepStrictEqual(entityStatesColl(conn).state, expected);
+
+      await Promise.resolve();
+      assert.deepStrictEqual(updates, [expected]);
+    });
+
+    it("should throttle incremental updates on leading and trailing edge", async () => {
+      const updates: unknown[] = [];
+      subscribeEntityStates(conn, (s) => updates.push(s), { throttleMs: 100 });
+      addLight("on", 1);
+      await Promise.resolve();
+
+      advance(100);
+      changeLight("off", 2);
+      await Promise.resolve();
+      assert.strictEqual(updates.length, 2);
+
+      advance(20);
+      changeLight("on", 3);
+      changeLight("off", 4);
+      await Promise.resolve();
+      assert.strictEqual(updates.length, 2);
+
+      advance(79);
+      assert.strictEqual(updates.length, 2);
+      advance(1);
+      assert.deepStrictEqual(updates[2], {
+        [MOCK_LIGHT.entity_id]: modernState(MOCK_LIGHT.entity_id, "off", 4),
+      });
+    });
+
+    it("should support dynamic throttleMs including Infinity and flushEntityStates", async () => {
+      let delay = Infinity;
+      const updates: unknown[] = [];
+      subscribeEntityStates(conn, (s) => updates.push(s), {
+        throttleMs: () => delay,
+      });
+      addLight("on", 1);
+      await Promise.resolve();
+      assert.strictEqual(updates.length, 1);
+
+      changeLight("off", 2);
+      advance(1000);
+      assert.strictEqual(updates.length, 1);
+
+      flushEntityStates(conn);
+      flushEntityStates(conn);
+      assert.strictEqual(updates.length, 2);
+
+      delay = 100;
+      changeLight("on", 3);
+      delay = 500;
+      advance(100);
+      assert.strictEqual(updates.length, 2);
+      assert.strictEqual(timers.size, 1);
+      delay = 150;
+      changeLight("off", 4);
+      advance(50);
+      assert.strictEqual(updates.length, 3);
+
+      delay = Infinity;
+      changeLight("on", 5);
+      advance(500);
+      assert.strictEqual(updates.length, 3);
+
+      delay = 0;
+      changeLight("off", 6);
+      await Promise.resolve();
+      assert.deepStrictEqual(updates[3], {
+        [MOCK_LIGHT.entity_id]: modernState(MOCK_LIGHT.entity_id, "off", 6),
+      });
+    });
+
+    it("should not restore states torn down during a pending batch and clear timers", async () => {
+      const updates: unknown[] = [];
+      const unsub = subscribeEntityStates(conn, (s) => updates.push(s), {
+        throttleMs: 100,
+      });
+      addLight("on", 1);
+      await Promise.resolve();
+      changeLight("off", 2);
+      assert.strictEqual(timers.size, 1);
+
+      unsub();
+      conn.fireEvent("disconnected");
+      flushEntityStates(conn);
+      await Promise.resolve();
+
+      assert.strictEqual(timers.size, 0);
+      advance(200);
+      assert.strictEqual(entityStatesColl(conn).state, undefined);
+      assert.strictEqual(updates.length, 1);
+    });
+
+    it("should reset pending batch on reconnect and flush snapshot immediately", async () => {
+      const updates: unknown[] = [];
+      subscribeEntityStates(conn, (s) => updates.push(s), { throttleMs: 500 });
+      addLight("on", 1, {
+        "sensor.ghost_probe": modernEntity("sensor.ghost_probe", "1", 2),
+      });
+      await Promise.resolve();
+      changeLight("off", 3);
+      assert.strictEqual(timers.size, 1);
+
+      conn.fireEvent("ready");
+      assert.strictEqual(timers.size, 0);
+      addLight("on", 4);
+      await Promise.resolve();
+
+      assert.strictEqual(updates.length, 2);
+      assert.deepStrictEqual(updates[1], {
+        [MOCK_LIGHT.entity_id]: modernState(MOCK_LIGHT.entity_id, "on", 4),
+      });
+    });
+
+    it("should warn when throttleMs does not match the existing collection", () => {
+      const warn = console.warn;
+      const warnings: unknown[][] = [];
+      console.warn = (...args: unknown[]) => warnings.push(args);
+      try {
+        entityStatesColl(conn, { throttleMs: 100 });
+        entityStatesColl(conn);
+        entityStatesColl(conn, { throttleMs: 100 });
+        assert.strictEqual(warnings.length, 0);
+        entityStatesColl(conn, { throttleMs: 200 });
+        assert.strictEqual(warnings.length, 1);
+      } finally {
+        console.warn = warn;
+      }
     });
   });
 });

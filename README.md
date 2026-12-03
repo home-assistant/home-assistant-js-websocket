@@ -231,6 +231,21 @@ await coll.refresh();
 coll.subscribe((states) => console.log(states));
 ```
 
+By default, your callback is called for every state message. On Home Assistant 2022.4+, pass `{ throttleMs }` (a number in milliseconds, or a `() => number` function) to fold updates arriving within the interval into one notification on the leading and trailing edge. Pass `0` to batch messages from the same task into a single microtask notification, or return `Infinity` to hold notifications until you call `flushEntityStates(conn)` or a later message sees a finite interval. `coll.state` is still updated on every message. The option only applies when the collection is created, so pass it on the first call for a connection.
+
+```javascript
+import {
+  subscribeEntityStates,
+  flushEntityStates,
+} from "home-assistant-js-websocket";
+
+subscribeEntityStates(conn, (states) => console.log("New states!", states), {
+  throttleMs: () => (document.hidden ? Infinity : 100),
+});
+// Flush any pending updates immediately (for example on visibilitychange).
+flushEntityStates(conn);
+```
+
 ### Config
 
 You can subscribe to the config of Home Assistant. Config can change when either a component gets loaded.
