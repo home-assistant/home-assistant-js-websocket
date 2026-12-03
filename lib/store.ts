@@ -1,4 +1,5 @@
 import { UnsubscribeFunc } from "./types.js";
+import { notifyStoreStateRead } from "./util.js";
 
 // (c) Jason Miller
 // Unistore - MIT license
@@ -14,7 +15,7 @@ type BoundAction<State> = (...args: any[]) => void;
 export type Store<State> = {
   state: State | undefined;
   action(action: Action<State>): BoundAction<State>;
-  setState(update: Partial<State>, overwrite?: boolean): void;
+  setState(update: Partial<State>, overwrite?: boolean, notify?: boolean): void;
   clearState(): void;
   subscribe(listener: Listener<State>): UnsubscribeFunc;
 };
@@ -34,8 +35,15 @@ export const createStore = <State>(state?: State): Store<State> => {
     listeners = out;
   }
 
-  function setState(update: Partial<State>, overwrite: boolean): void {
+  function setState(
+    update: Partial<State>,
+    overwrite = false,
+    notify = true,
+  ): void {
     state = overwrite ? (update as State) : { ...state!, ...update };
+    if (!notify) {
+      return;
+    }
     let currentListeners = listeners;
     for (let i = 0; i < currentListeners.length; i++) {
       currentListeners[i](state);
@@ -47,8 +55,9 @@ export const createStore = <State>(state?: State): Store<State> => {
    * @name store
    */
 
-  return {
+  const store: Store<State> = {
     get state() {
+      notifyStoreStateRead(store);
       return state;
     },
 
@@ -80,6 +89,7 @@ export const createStore = <State>(state?: State): Store<State> => {
      * Apply a partial state object to the current state, invoking registered listeners.
      * @param {Object} update				An object with properties to be merged into state
      * @param {Boolean} [overwrite=false]	If `true`, update will replace state instead of being merged into it
+     * @param {Boolean} [notify=true]	If `false`, listeners are not called
      */
     setState,
 
@@ -106,4 +116,6 @@ export const createStore = <State>(state?: State): Store<State> => {
     //  */
     // unsubscribe,
   };
+
+  return store;
 };

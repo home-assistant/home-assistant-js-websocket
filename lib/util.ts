@@ -1,3 +1,54 @@
+import type { MessageBase } from "./types.js";
+
+type ServiceCallListener = (message: MessageBase) => void;
+
+const serviceCallListeners = new WeakMap<object, Set<ServiceCallListener>>();
+const storeReadListeners = new WeakMap<object, () => void>();
+
+export function setStoreStateReadListener(
+  store: object,
+  listener: () => void,
+): () => void {
+  storeReadListeners.set(store, listener);
+  return () => {
+    if (storeReadListeners.get(store) === listener) {
+      storeReadListeners.delete(store);
+    }
+  };
+}
+
+export function notifyStoreStateRead(store: object): void {
+  storeReadListeners.get(store)?.();
+}
+
+export function addServiceCallListener(
+  conn: object,
+  listener: ServiceCallListener,
+): () => void {
+  let listeners = serviceCallListeners.get(conn);
+  if (!listeners) {
+    listeners = new Set();
+    serviceCallListeners.set(conn, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    listeners!.delete(listener);
+    if (listeners!.size === 0) {
+      serviceCallListeners.delete(conn);
+    }
+  };
+}
+
+export function notifyServiceCall(conn: object, message: MessageBase): void {
+  const listeners = serviceCallListeners.get(conn);
+  if (!listeners) {
+    return;
+  }
+  for (const listener of listeners) {
+    listener(message);
+  }
+}
+
 export function parseQuery<T>(queryString: string) {
   const query: any = {};
   const items = queryString.split("&");

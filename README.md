@@ -231,6 +231,29 @@ await coll.refresh();
 coll.subscribe((states) => console.log(states));
 ```
 
+Both `entityStatesColl` and `subscribeEntityStates` accept an optional `options` argument with `throttleUpdates` (opt-in; defaults to `false`). Options apply when the collection is first created. When enabled, entity state updates are coalesced in place on the store while subscriber notifications adaptively throttle based on measured publish and paint cost, fast-pathing user actions (matching `userId` or recent `call_service` entity targets) and deferring notifications while the tab is hidden.
+
+```javascript
+import {
+  subscribeEntityStates,
+  flushEntityStates,
+} from "home-assistant-js-websocket";
+
+subscribeEntityStates(conn, (states) => console.log("New states!", states), {
+  throttleUpdates: {
+    userId: () => currentUserId,
+    // targetDutyCycle: 0.12,
+    // minIntervalMs: 16,
+    // maxIntervalMs: 1000,
+    // snapshotThresholdMsPer1k: 4.0,
+    // pauseWhenHidden: true,
+  },
+});
+
+// Flush any pending throttled updates immediately if needed.
+flushEntityStates(conn);
+```
+
 ### Config
 
 You can subscribe to the config of Home Assistant. Config can change when either a component gets loaded.

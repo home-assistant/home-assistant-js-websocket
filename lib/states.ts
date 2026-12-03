@@ -9,6 +9,19 @@ import { Connection } from "./connection.js";
 import { Store } from "./store.js";
 import { getStates } from "./commands.js";
 import { atLeastHaVersion } from "./util.js";
+import {
+  createStateUpdateThrottler,
+  ResolvedThrottleOptions,
+  resolveThrottleOptions,
+  throttleOptionsEqual,
+  ThrottleUpdatesOptions,
+} from "./throttle.js";
+
+export type { ThrottleUpdatesOptions };
+
+export type EntityStatesCollectionOptions = {
+  throttleUpdates?: boolean | ThrottleUpdatesOptions;
+};
 
 interface EntityState {
   /** state */
@@ -41,16 +54,10 @@ interface StatesUpdates {
   /** remove */
   r?: string[]; // remove
   /** change */
-  c: Record<string, EntityDiff>;
+  c?: Record<string, EntityDiff>;
 }
 
-function processEvent(
-  store: Store<HassEntityStates>,
-  updates: StatesUpdates,
-  replace: boolean,
-) {
-  const state = replace ? {} : { ...store.state };
-
+function applyUpdates(state: HassEntityStates, updates: StatesUpdates) {
   if (updates.a) {
     for (const entityId in updates.a) {
       const newState = updates.a[entityId];
@@ -127,38 +134,84 @@ function processEvent(
       state[entityId] = entityState;
     }
   }
-
-  store.setState(state, true);
 }
+
+const activeFlushers = new WeakMap<Connection, () => void>();
+
+export const flushEntityStates = (conn: Connection): void => {
+  activeFlushers.get(conn)?.();
+};
 
 const subscribeUpdates = async (
   conn: Connection,
   store: Store<HassEntityStates>,
+  throttleOptions?: ResolvedThrottleOptions,
 ) => {
-  let replace = true;
-  const markReplace = () => {
-    replace = true;
+  if (!throttleOptions) {
+    let replace = true;
+    const markReplace = () => {
+      replace = true;
+    };
+
+    conn.addEventListener("ready", markReplace);
+
+    try {
+      const unsub = await conn.subscribeMessage<StatesUpdates>(
+        (ev) => {
+          const state = replace ? {} : { ...store.state };
+          applyUpdates(state, ev);
+          replace = false;
+          store.setState(state, true);
+        },
+        {
+          type: "subscribe_entities",
+        },
+      );
+
+      return () => {
+        conn.removeEventListener("ready", markReplace);
+        void unsub();
+      };
+    } catch (err) {
+      conn.removeEventListener("ready", markReplace);
+      throw err;
+    }
+  }
+
+  const throttler = createStateUpdateThrottler(
+    conn,
+    store,
+    throttleOptions,
+    applyUpdates,
+  );
+  const markReplace = () => throttler.markReplace();
+  const flush = () => throttler.flush();
+
+  const cleanup = () => {
+    conn.removeEventListener("ready", markReplace);
+    if (activeFlushers.get(conn) === flush) {
+      activeFlushers.delete(conn);
+    }
+    throttler.destroy();
   };
 
+  activeFlushers.set(conn, flush);
   conn.addEventListener("ready", markReplace);
 
   try {
     const unsub = await conn.subscribeMessage<StatesUpdates>(
-      (ev) => {
-        processEvent(store, ev, replace);
-        replace = false;
-      },
+      (ev) => throttler.handleEvent(ev),
       {
         type: "subscribe_entities",
       },
     );
 
     return () => {
-      conn.removeEventListener("ready", markReplace);
+      cleanup();
       void unsub();
     };
   } catch (err) {
-    conn.removeEventListener("ready", markReplace);
+    cleanup();
     throw err;
   }
 };
@@ -201,20 +254,52 @@ const legacySubscribeUpdates = (
     "state_changed",
   );
 
-export const entityStatesColl = (conn: Connection) =>
-  atLeastHaVersion(conn.haVersion, 2022, 4, 0)
-    ? getCollection(conn, "_ent", undefined, subscribeUpdates)
-    : getCollection(
-        conn,
-        "_ent",
-        legacyFetchEntityStates,
-        legacySubscribeUpdates,
-      );
+const createdWithThrottleUpdates = new WeakMap<
+  object,
+  ResolvedThrottleOptions | false
+>();
+
+export const entityStatesColl = (
+  conn: Connection,
+  options?: EntityStatesCollectionOptions,
+) => {
+  if (!atLeastHaVersion(conn.haVersion, 2022, 4, 0)) {
+    return getCollection(
+      conn,
+      "_ent",
+      legacyFetchEntityStates,
+      legacySubscribeUpdates,
+    );
+  }
+  const throttleOptions = resolveThrottleOptions(options?.throttleUpdates);
+  const storedOption: ResolvedThrottleOptions | false =
+    throttleOptions ?? false;
+  const exists = Boolean((conn as unknown as Record<string, unknown>)._ent);
+  const coll = getCollection<HassEntityStates>(
+    conn,
+    "_ent",
+    undefined,
+    (conn, store) => subscribeUpdates(conn, store, throttleOptions),
+  );
+  if (!exists) {
+    createdWithThrottleUpdates.set(coll, storedOption);
+  } else if (
+    options?.throttleUpdates !== undefined &&
+    createdWithThrottleUpdates.has(coll) &&
+    !throttleOptionsEqual(createdWithThrottleUpdates.get(coll)!, storedOption)
+  ) {
+    console.warn(
+      "Entity states collection already exists with different throttleUpdates options, ignoring new throttleUpdates option",
+    );
+  }
+  return coll;
+};
 
 export const subscribeEntityStates = (
   conn: Connection,
   onChange: (state: HassEntityStates) => void,
-): UnsubscribeFunc => entityStatesColl(conn).subscribe(onChange);
+  options?: EntityStatesCollectionOptions,
+): UnsubscribeFunc => entityStatesColl(conn, options).subscribe(onChange);
 
 /** @deprecated Use entityStatesColl */
 export const entitiesColl = entityStatesColl;

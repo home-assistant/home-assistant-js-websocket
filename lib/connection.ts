@@ -11,6 +11,7 @@ import {
 import { HassEvent, MessageBase } from "./types.js";
 import { HaWebSocket } from "./socket.js";
 import type { Auth } from "./auth.js";
+import { notifyServiceCall } from "./util.js";
 
 const DEBUG = false;
 
@@ -320,6 +321,9 @@ export class Connection {
     message.id = commandId;
 
     this.socket!.send(JSON.stringify(message));
+    if (message.type === "call_service") {
+      notifyServiceCall(this, message);
+    }
   }
 
   sendMessagePromise<Result>(message: MessageBase): Promise<Result> {
