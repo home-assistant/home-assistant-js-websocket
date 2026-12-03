@@ -1,6 +1,6 @@
 import * as assert from "assert";
 
-import { subscribeEntityStates } from "../dist/states.js";
+import { entityStatesColl, subscribeEntityStates } from "../dist/states.js";
 import { MockConnection, AwaitableEvent } from "./util.ts";
 
 const MOCK_LIGHT = {
@@ -202,5 +202,129 @@ describe("subscribeEntityStates", () => {
     assert.deepStrictEqual(entities, {
       [MOCK_LIGHT.entity_id]: modernState(MOCK_LIGHT.entity_id, "on", 3),
     });
+  });
+
+  it("should reuse last_changed when lu === lc and format distinct lu", async () => {
+    const origToISOString = Date.prototype.toISOString;
+    let isoCalls = 0;
+    Date.prototype.toISOString = function () {
+      isoCalls++;
+      return origToISOString.call(this);
+    };
+    try {
+      awaitableEvent.prime();
+      subscribeEntityStates(conn, awaitableEvent.set);
+      conn.mockEvent("subscribe_entities", {
+        a: {
+          [MOCK_LIGHT.entity_id]: modernEntity(MOCK_LIGHT.entity_id, "on", 10),
+          [MOCK_SWITCH.entity_id]: {
+            ...modernEntity(MOCK_SWITCH.entity_id, "off", 10),
+            lu: 20,
+          },
+        },
+        c: {},
+      });
+
+      const entities = await awaitableEvent.wait();
+      assert.strictEqual(isoCalls, 3);
+      assert.strictEqual(
+        entities[MOCK_LIGHT.entity_id].last_updated,
+        entities[MOCK_LIGHT.entity_id].last_changed,
+      );
+      assert.strictEqual(
+        entities[MOCK_SWITCH.entity_id].last_changed,
+        origToISOString.call(new Date(10_000)),
+      );
+      assert.strictEqual(
+        entities[MOCK_SWITCH.entity_id].last_updated,
+        origToISOString.call(new Date(20_000)),
+      );
+    } finally {
+      Date.prototype.toISOString = origToISOString;
+    }
+  });
+
+  it("should rebuild attributes on removal, let toRemove win, preserve __proto__, and throw on non-iterable toRemove.a", () => {
+    const coll = entityStatesColl(conn);
+    const states: any[] = [];
+    coll.subscribe((state) => states.push(state));
+
+    const initialAttrs = JSON.parse(
+      '{"brightness":100,"color":"red","__proto__":{"safe":true}}',
+    );
+    conn.mockEvent("subscribe_entities", {
+      a: {
+        [MOCK_LIGHT.entity_id]: {
+          ...modernEntity(MOCK_LIGHT.entity_id, "on", 1),
+          a: initialAttrs,
+        },
+      },
+      c: {},
+    });
+
+    conn.mockEvent("subscribe_entities", {
+      c: {
+        [MOCK_LIGHT.entity_id]: {
+          "+": { a: { brightness: 200, mode: "warm" } },
+          "-": { a: ["color", "brightness"] },
+        },
+      },
+    });
+
+    const attrs = coll.state[MOCK_LIGHT.entity_id].attributes;
+    assert.strictEqual(Object.getPrototypeOf(attrs), Object.prototype);
+    assert.ok(Object.prototype.hasOwnProperty.call(attrs, "__proto__"));
+    assert.deepStrictEqual(attrs["__proto__"], { safe: true });
+    assert.deepStrictEqual(Object.keys(attrs).sort(), ["__proto__", "mode"]);
+    assert.strictEqual(attrs.mode, "warm");
+    assert.strictEqual(initialAttrs.brightness, 100);
+
+    assert.throws(() => {
+      conn.mockEvent("subscribe_entities", {
+        c: { [MOCK_LIGHT.entity_id]: { "-": { a: 123 as any } } },
+      });
+    }, TypeError);
+    assert.strictEqual(states.length, 2);
+  });
+
+  it("should skip no-op incremental updates but publish empty snapshots on replace", () => {
+    const coll = entityStatesColl(conn);
+    const states: any[] = [];
+    coll.subscribe((state) => states.push(state));
+
+    conn.mockEvent("subscribe_entities", {});
+    assert.strictEqual(states.length, 1);
+    assert.deepStrictEqual(coll.state, {});
+
+    conn.mockEvent("subscribe_entities", {
+      a: {
+        [MOCK_LIGHT.entity_id]: modernEntity(MOCK_LIGHT.entity_id, "on", 1),
+      },
+      c: {},
+    });
+    const prevState = coll.state;
+
+    conn.mockEvent("subscribe_entities", {});
+    conn.mockEvent("subscribe_entities", { a: {}, r: [], c: {} });
+    conn.mockEvent("subscribe_entities", { r: ["sensor.unknown"] });
+    assert.strictEqual(states.length, 2);
+    assert.strictEqual(coll.state, prevState);
+
+    const origWarn = console.warn;
+    const warnings: any[][] = [];
+    console.warn = (...args: any[]) => warnings.push(args);
+    try {
+      conn.mockEvent("subscribe_entities", {
+        c: { "sensor.unknown": { "+": { s: "on" } } },
+      });
+    } finally {
+      console.warn = origWarn;
+    }
+
+    assert.deepStrictEqual(warnings, [
+      ["Received state update for unknown entity", "sensor.unknown"],
+    ]);
+    assert.strictEqual(states.length, 2);
+    assert.strictEqual(coll.state, prevState);
   });
 });

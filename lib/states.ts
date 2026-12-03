@@ -44,17 +44,63 @@ interface StatesUpdates {
   c: Record<string, EntityDiff>;
 }
 
+const hasOwn = Object.prototype.hasOwnProperty;
+
+function copyAttributes(
+  target: Record<string, any>,
+  source: Record<string, any> | undefined,
+  removed: Set<string>,
+) {
+  if (!source) return;
+  for (const key in source) {
+    if (!hasOwn.call(source, key) || removed.has(key)) continue;
+    if (key === "__proto__") {
+      Object.defineProperty(target, key, {
+        value: source[key],
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    } else {
+      target[key] = source[key];
+    }
+  }
+}
+
+function updateAttributes(
+  current: Record<string, any>,
+  toAdd?: Record<string, any>,
+  toRemove?: string[],
+): Record<string, any> {
+  if (!toRemove) {
+    return toAdd ? { ...current, ...toAdd } : current;
+  }
+
+  const removed = new Set<string>();
+  for (const key of toRemove) {
+    removed.add(String(key));
+  }
+
+  const next: Record<string, any> = {};
+  copyAttributes(next, current, removed);
+  copyAttributes(next, toAdd, removed);
+  return next;
+}
+
 function processEvent(
   store: Store<HassEntityStates>,
   updates: StatesUpdates,
   replace: boolean,
 ) {
-  const state = replace ? {} : { ...store.state };
+  let state: HassEntityStates | undefined = replace ? {} : undefined;
+  const currentState = replace ? undefined : store.state;
 
   if (updates.a) {
     for (const entityId in updates.a) {
+      if (!hasOwn.call(updates.a, entityId)) continue;
+      if (!state) state = { ...currentState };
       const newState = updates.a[entityId];
-      let last_changed = new Date(newState.lc * 1000).toISOString();
+      const last_changed = new Date(newState.lc * 1000).toISOString();
       state[entityId] = {
         entity_id: entityId,
         state: newState.s,
@@ -64,22 +110,30 @@ function processEvent(
             ? { id: newState.c, parent_id: null, user_id: null }
             : newState.c,
         last_changed: last_changed,
-        last_updated: newState.lu
-          ? new Date(newState.lu * 1000).toISOString()
-          : last_changed,
+        last_updated:
+          newState.lu && newState.lu !== newState.lc
+            ? new Date(newState.lu * 1000).toISOString()
+            : last_changed,
       };
     }
   }
 
   if (updates.r) {
     for (const entityId of updates.r) {
-      delete state[entityId];
+      const target = state || currentState;
+      if (target && hasOwn.call(target, entityId)) {
+        if (!state) state = { ...currentState };
+        delete state[entityId];
+      }
     }
   }
 
   if (updates.c) {
     for (const entityId in updates.c) {
-      let entityState = state[entityId];
+      if (!hasOwn.call(updates.c, entityId)) continue;
+      const target = state || currentState;
+      let entityState =
+        target && hasOwn.call(target, entityId) ? target[entityId] : undefined;
 
       if (!entityState) {
         console.warn("Received state update for unknown entity", entityId);
@@ -89,10 +143,6 @@ function processEvent(
       entityState = { ...entityState };
 
       const { "+": toAdd, "-": toRemove } = updates.c[entityId];
-      const attributesChanged = toAdd?.a || toRemove?.a;
-      const attributes = attributesChanged
-        ? { ...entityState.attributes }
-        : entityState.attributes;
 
       if (toAdd) {
         if (toAdd.s !== undefined) {
@@ -112,23 +162,24 @@ function processEvent(
         } else if (toAdd.lu) {
           entityState.last_updated = new Date(toAdd.lu * 1000).toISOString();
         }
-        if (toAdd.a) {
-          Object.assign(attributes, toAdd.a);
-        }
       }
-      if (toRemove?.a) {
-        for (const key of toRemove.a) {
-          delete attributes[key];
-        }
+      const addedAttrs = toAdd?.a;
+      const removedAttrs = toRemove?.a;
+      if (addedAttrs || removedAttrs) {
+        entityState.attributes = updateAttributes(
+          entityState.attributes,
+          addedAttrs,
+          removedAttrs,
+        );
       }
-      if (attributesChanged) {
-        entityState.attributes = attributes;
-      }
+      if (!state) state = { ...currentState };
       state[entityId] = entityState;
     }
   }
 
-  store.setState(state, true);
+  if (state) {
+    store.setState(state, true);
+  }
 }
 
 const subscribeUpdates = async (
