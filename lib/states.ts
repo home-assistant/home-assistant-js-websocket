@@ -44,13 +44,7 @@ interface StatesUpdates {
   c: Record<string, EntityDiff>;
 }
 
-function processEvent(
-  store: Store<HassEntityStates>,
-  updates: StatesUpdates,
-  replace: boolean,
-) {
-  const state = replace ? {} : { ...store.state };
-
+function applyUpdates(state: HassEntityStates, updates: StatesUpdates) {
   if (updates.a) {
     for (const entityId in updates.a) {
       const newState = updates.a[entityId];
@@ -127,17 +121,36 @@ function processEvent(
       state[entityId] = entityState;
     }
   }
-
-  store.setState(state, true);
 }
+
+export type EntityStatesCollectionOptions = {
+  /**
+   * Apply all messages handled before the next microtask (in browsers, one
+   * websocket frame) to one copy of the states and call subscribers once for
+   * them. Subscribers then miss a change that is undone within that batch. The
+   * store state is still updated for every message, in place until the batch
+   * is published. Applies when the collection is created.
+   */
+  batchUpdates?: boolean;
+};
 
 const subscribeUpdates = async (
   conn: Connection,
   store: Store<HassEntityStates>,
+  batchUpdates: boolean,
 ) => {
   let replace = true;
+  let pending: HassEntityStates | undefined;
   const markReplace = () => {
     replace = true;
+  };
+  const flush = () => {
+    const state = pending!;
+    pending = undefined;
+    // The collection was torn down meanwhile: don't bring the old states back.
+    if (store.state === state) {
+      store.setState(state, true);
+    }
   };
 
   conn.addEventListener("ready", markReplace);
@@ -145,8 +158,20 @@ const subscribeUpdates = async (
   try {
     const unsub = await conn.subscribeMessage<StatesUpdates>(
       (ev) => {
-        processEvent(store, ev, replace);
-        replace = false;
+        if (!batchUpdates) {
+          const state = replace ? {} : { ...store.state };
+          applyUpdates(state, ev);
+          replace = false;
+          store.setState(state, true);
+          return;
+        }
+        if (!pending) {
+          pending = replace ? {} : { ...store.state };
+          replace = false;
+          store.setState(pending, true, false);
+          Promise.resolve().then(flush);
+        }
+        applyUpdates(pending, ev);
       },
       {
         type: "subscribe_entities",
@@ -201,20 +226,47 @@ const legacySubscribeUpdates = (
     "state_changed",
   );
 
-export const entityStatesColl = (conn: Connection) =>
-  atLeastHaVersion(conn.haVersion, 2022, 4, 0)
-    ? getCollection(conn, "_ent", undefined, subscribeUpdates)
-    : getCollection(
-        conn,
-        "_ent",
-        legacyFetchEntityStates,
-        legacySubscribeUpdates,
-      );
+const createdWithBatchUpdates = new WeakMap<object, boolean>();
+
+export const entityStatesColl = (
+  conn: Connection,
+  options?: EntityStatesCollectionOptions,
+) => {
+  if (!atLeastHaVersion(conn.haVersion, 2022, 4, 0)) {
+    return getCollection(
+      conn,
+      "_ent",
+      legacyFetchEntityStates,
+      legacySubscribeUpdates,
+    );
+  }
+  const batchUpdates = options?.batchUpdates ?? false;
+  const exists = "_ent" in conn;
+  const coll = getCollection<HassEntityStates>(
+    conn,
+    "_ent",
+    undefined,
+    (conn, store) => subscribeUpdates(conn, store, batchUpdates),
+  );
+  if (!exists) {
+    createdWithBatchUpdates.set(coll, batchUpdates);
+  } else if (
+    options?.batchUpdates !== undefined &&
+    createdWithBatchUpdates.has(coll) &&
+    createdWithBatchUpdates.get(coll) !== batchUpdates
+  ) {
+    console.warn(
+      `Entity states collection already exists with batchUpdates: ${createdWithBatchUpdates.get(coll)}, ignoring batchUpdates: ${batchUpdates}`,
+    );
+  }
+  return coll;
+};
 
 export const subscribeEntityStates = (
   conn: Connection,
   onChange: (state: HassEntityStates) => void,
-): UnsubscribeFunc => entityStatesColl(conn).subscribe(onChange);
+  options?: EntityStatesCollectionOptions,
+): UnsubscribeFunc => entityStatesColl(conn, options).subscribe(onChange);
 
 /** @deprecated Use entityStatesColl */
 export const entitiesColl = entityStatesColl;
