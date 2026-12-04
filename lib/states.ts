@@ -107,10 +107,9 @@ function applyUpdates(
             ? { id: newState.c, parent_id: null, user_id: null }
             : newState.c,
         last_changed: last_changed,
-        last_updated:
-          newState.lu && newState.lu !== newState.lc
-            ? new Date(newState.lu * 1000).toISOString()
-            : last_changed,
+        last_updated: newState.lu
+          ? new Date(newState.lu * 1000).toISOString()
+          : last_changed,
       };
     }
   }

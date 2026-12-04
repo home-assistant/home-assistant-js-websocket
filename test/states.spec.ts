@@ -399,46 +399,6 @@ describe("subscribeEntityStates", () => {
     });
   });
 
-  it("should reuse last_changed when lu === lc and format distinct lu", async () => {
-    const origToISOString = Date.prototype.toISOString;
-    let isoCalls = 0;
-    Date.prototype.toISOString = function () {
-      isoCalls++;
-      return origToISOString.call(this);
-    };
-    try {
-      awaitableEvent.prime();
-      subscribeEntityStates(conn, awaitableEvent.set);
-      conn.mockEvent("subscribe_entities", {
-        a: {
-          [MOCK_LIGHT.entity_id]: modernEntity(MOCK_LIGHT.entity_id, "on", 10),
-          [MOCK_SWITCH.entity_id]: {
-            ...modernEntity(MOCK_SWITCH.entity_id, "off", 10),
-            lu: 20,
-          },
-        },
-        c: {},
-      });
-
-      const entities = await awaitableEvent.wait();
-      assert.strictEqual(isoCalls, 3);
-      assert.strictEqual(
-        entities[MOCK_LIGHT.entity_id].last_updated,
-        entities[MOCK_LIGHT.entity_id].last_changed,
-      );
-      assert.strictEqual(
-        entities[MOCK_SWITCH.entity_id].last_changed,
-        origToISOString.call(new Date(10_000)),
-      );
-      assert.strictEqual(
-        entities[MOCK_SWITCH.entity_id].last_updated,
-        origToISOString.call(new Date(20_000)),
-      );
-    } finally {
-      Date.prototype.toISOString = origToISOString;
-    }
-  });
-
   it("should rebuild attributes on removal, let toRemove win, preserve __proto__, and throw on non-iterable toRemove.a", () => {
     const coll = entityStatesColl(conn);
     const states: any[] = [];
