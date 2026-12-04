@@ -210,6 +210,9 @@ const subscribeUpdates = async (
   try {
     const unsub = await conn.subscribeMessage<StatesUpdates>(
       (ev) => {
+        // The collection was torn down, but the subscription is still being
+        // removed: don't bring the states back.
+        if (!replace && store.state === undefined) return;
         const state = applyUpdates(
           replace ? undefined : store.state,
           ev,
