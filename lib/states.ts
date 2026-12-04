@@ -177,57 +177,135 @@ function applyUpdates(
 
 export type EntityStatesCollectionOptions = {
   /**
-   * Apply all messages handled before the next microtask (in browsers, one
-   * websocket frame) to one copy of the states and call subscribers once for
-   * them. Subscribers then miss a change that is undone within that batch. The
-   * store state is still updated for every message, in place until the batch
-   * is published. Applies when the collection is created.
+   * Apply messages handled before the next microtask as one update.
+   * The store state is still updated for every message.
+   * Applies when the collection is created.
    */
   batchUpdates?: boolean;
+  /**
+   * Minimum interval in ms between subscriber notifications, or a getter
+   * returning it. `0` batches same-task messages into one microtask; `Infinity`
+   * holds notifications until `flushEntityStates` is called or a later message
+   * sees a finite interval. `coll.state` still updates on every message.
+   * Applies on Home Assistant 2022.4+ when the collection is created.
+   */
+  throttleMs?: number | (() => number);
+};
+
+const flushers = new WeakMap<Connection, () => void>();
+
+export const flushEntityStates = (conn: Connection): void => {
+  flushers.get(conn)?.();
 };
 
 const subscribeUpdates = async (
   conn: Connection,
   store: Store<HassEntityStates>,
-  batchUpdates: boolean,
+  throttleMs?: number | (() => number),
 ) => {
   let replace = true;
   let pending: HassEntityStates | undefined;
-  const markReplace = () => {
-    replace = true;
-  };
-  const flush = () => {
-    const state = pending!;
+  let timer: number | undefined;
+  let timerDueAt = 0;
+  let microtask: HassEntityStates | undefined;
+  let lastPublishAt = -Infinity;
+
+  const resetPending = () => {
+    clearTimeout(timer);
+    timer = undefined;
+    microtask = undefined;
     pending = undefined;
-    // The collection was torn down meanwhile: don't bring the old states back.
-    if (store.state === state) {
-      store.setState(state, true);
-    }
   };
 
+  const flush = () => {
+    const state = pending;
+    resetPending();
+    // The collection was torn down meanwhile: don't bring the old states back.
+    if (!state || store.state !== state) return;
+    lastPublishAt = Date.now();
+    store.setState(state, true);
+  };
+
+  const onTimer = () => {
+    timer = undefined;
+    if (!pending) return;
+    if (typeof throttleMs === "function") {
+      const delay = throttleMs();
+      if (delay === Infinity) return;
+      const elapsed = Date.now() - lastPublishAt;
+      if (delay > 0 && elapsed >= 0 && elapsed < delay) {
+        timerDueAt = lastPublishAt + delay;
+        timer = setTimeout(onTimer, delay - elapsed);
+        return;
+      }
+    }
+    flush();
+  };
+
+  const scheduleMicrotask = (state: HassEntityStates) => {
+    clearTimeout(timer);
+    timer = undefined;
+    if (microtask === state) return;
+    microtask = state;
+    Promise.resolve().then(() => {
+      if (microtask === state) flush();
+    });
+  };
+
+  const markReplace = () => {
+    replace = true;
+    resetPending();
+  };
+
+  const cleanup = () => {
+    resetPending();
+    conn.removeEventListener("ready", markReplace);
+    if (flushers.get(conn) === flush) flushers.delete(conn);
+  };
   conn.addEventListener("ready", markReplace);
+  if (throttleMs !== undefined) flushers.set(conn, flush);
 
   try {
     const unsub = await conn.subscribeMessage<StatesUpdates>(
       (ev) => {
+        const isReplace = replace;
         const state = applyUpdates(
-          replace ? undefined : store.state,
+          isReplace ? undefined : store.state,
           ev,
-          replace ? {} : pending,
+          isReplace ? {} : pending,
         );
         replace = false;
         if (!state) return;
-        if (!batchUpdates) {
+        if (throttleMs === undefined) {
           store.setState(state, true);
           return;
         }
+
         if (state !== pending) {
-          const scheduleFlush = !pending;
           pending = state;
           store.setState(pending, true, false);
-          if (scheduleFlush) {
-            Promise.resolve().then(flush);
-          }
+        }
+
+        if (isReplace) {
+          scheduleMicrotask(pending);
+          return;
+        }
+
+        const delay =
+          typeof throttleMs === "function" ? throttleMs() : throttleMs;
+        const elapsed = Date.now() - lastPublishAt;
+        if (delay === Infinity) {
+          clearTimeout(timer);
+          timer = undefined;
+        } else if (!(delay > 0) || elapsed < 0 || elapsed >= delay) {
+          scheduleMicrotask(pending);
+        } else if (
+          microtask === undefined &&
+          (timer === undefined || lastPublishAt + delay < timerDueAt)
+        ) {
+          clearTimeout(timer);
+          timerDueAt = lastPublishAt + delay;
+          timer = setTimeout(onTimer, delay - elapsed);
         }
       },
       {
@@ -236,11 +314,11 @@ const subscribeUpdates = async (
     );
 
     return () => {
-      conn.removeEventListener("ready", markReplace);
+      cleanup();
       void unsub();
     };
   } catch (err) {
-    conn.removeEventListener("ready", markReplace);
+    cleanup();
     throw err;
   }
 };
@@ -283,6 +361,10 @@ const legacySubscribeUpdates = (
     "state_changed",
   );
 
+const createdWithThrottleMs = new WeakMap<
+  object,
+  EntityStatesCollectionOptions["throttleMs"]
+>();
 const createdWithBatchUpdates = new WeakMap<object, boolean>();
 
 export const entityStatesColl = (
@@ -297,17 +379,34 @@ export const entityStatesColl = (
       legacySubscribeUpdates,
     );
   }
+  const throttleMs = options?.throttleMs;
   const batchUpdates = options?.batchUpdates ?? false;
   const exists = "_ent" in conn;
   const coll = getCollection<HassEntityStates>(
     conn,
     "_ent",
     undefined,
-    (conn, store) => subscribeUpdates(conn, store, batchUpdates),
+    (conn, store) =>
+      subscribeUpdates(
+        conn,
+        store,
+        throttleMs ?? (batchUpdates ? 0 : undefined),
+      ),
   );
   if (!exists) {
+    createdWithThrottleMs.set(coll, throttleMs);
     createdWithBatchUpdates.set(coll, batchUpdates);
   } else if (
+    throttleMs !== undefined &&
+    createdWithThrottleMs.has(coll) &&
+    createdWithThrottleMs.get(coll) !== throttleMs
+  ) {
+    console.warn(
+      "Entity states collection already exists with a different throttleMs option, ignoring new throttleMs",
+    );
+  }
+  if (
+    exists &&
     options?.batchUpdates !== undefined &&
     createdWithBatchUpdates.has(coll) &&
     createdWithBatchUpdates.get(coll) !== batchUpdates
