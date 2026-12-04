@@ -244,6 +244,68 @@ describe("subscribeEntityStates", () => {
     assert.strictEqual(updates.length, 1);
   });
 
+  it("should skip no-op batches but publish empty snapshots", async () => {
+    const updates: unknown[] = [];
+    subscribeEntityStates(conn, (entities) => updates.push(entities), {
+      batchUpdates: true,
+    });
+    const coll = entityStatesColl(conn);
+
+    conn.mockEvent("subscribe_entities", {});
+    await Promise.resolve();
+    assert.deepStrictEqual(updates, [{}]);
+    const initial = coll.state;
+
+    conn.mockEvent("subscribe_entities", {});
+    conn.mockEvent("subscribe_entities", { a: {}, r: [], c: {} });
+    conn.mockEvent("subscribe_entities", { r: ["sensor.unknown"] });
+    await Promise.resolve();
+    assert.strictEqual(updates.length, 1);
+    assert.strictEqual(coll.state, initial);
+
+    conn.mockEvent("subscribe_entities", {
+      a: {
+        [MOCK_LIGHT.entity_id]: modernEntity(MOCK_LIGHT.entity_id, "on", 1),
+      },
+    });
+    const pending = coll.state;
+    assert.notStrictEqual(pending, initial);
+    conn.mockEvent("subscribe_entities", {
+      c: { [MOCK_LIGHT.entity_id]: { "+": { s: "off", lc: 2 } } },
+    });
+    assert.strictEqual(coll.state, pending);
+    assert.deepStrictEqual(initial, {});
+    await Promise.resolve();
+    assert.strictEqual(updates.length, 2);
+    assert.deepStrictEqual(coll.state, {
+      [MOCK_LIGHT.entity_id]: modernState(MOCK_LIGHT.entity_id, "off", 2),
+    });
+
+    conn.fireEvent("ready");
+    conn.mockEvent("subscribe_entities", {});
+    await Promise.resolve();
+    assert.strictEqual(updates.length, 3);
+    assert.deepStrictEqual(coll.state, {});
+  });
+
+  it("should replace a pending batch with a snapshot after reconnect", async () => {
+    const updates: unknown[] = [];
+    subscribeEntityStates(conn, (entities) => updates.push(entities), {
+      batchUpdates: true,
+    });
+    conn.mockEvent("subscribe_entities", {
+      a: {
+        [MOCK_LIGHT.entity_id]: modernEntity(MOCK_LIGHT.entity_id, "on", 1),
+      },
+    });
+    conn.fireEvent("ready");
+    conn.mockEvent("subscribe_entities", {});
+    await Promise.resolve();
+
+    assert.deepStrictEqual(updates, [{}]);
+    assert.deepStrictEqual(entityStatesColl(conn).state, {});
+  });
+
   it("should not restore states torn down during a batch", async () => {
     const unsubscribe = subscribeEntityStates(conn, () => undefined, {
       batchUpdates: true,
@@ -335,5 +397,89 @@ describe("subscribeEntityStates", () => {
     assert.deepStrictEqual(entities, {
       [MOCK_LIGHT.entity_id]: modernState(MOCK_LIGHT.entity_id, "on", 3),
     });
+  });
+
+  it("should rebuild attributes on removal, let toRemove win, preserve __proto__, and throw on non-iterable toRemove.a", () => {
+    const coll = entityStatesColl(conn);
+    const states: any[] = [];
+    coll.subscribe((state) => states.push(state));
+
+    const initialAttrs = JSON.parse(
+      '{"brightness":100,"color":"red","__proto__":{"safe":true}}',
+    );
+    conn.mockEvent("subscribe_entities", {
+      a: {
+        [MOCK_LIGHT.entity_id]: {
+          ...modernEntity(MOCK_LIGHT.entity_id, "on", 1),
+          a: initialAttrs,
+        },
+      },
+      c: {},
+    });
+
+    conn.mockEvent("subscribe_entities", {
+      c: {
+        [MOCK_LIGHT.entity_id]: {
+          "+": { a: { brightness: 200, mode: "warm" } },
+          "-": { a: ["color", "brightness"] },
+        },
+      },
+    });
+
+    const attrs = coll.state[MOCK_LIGHT.entity_id].attributes;
+    assert.strictEqual(Object.getPrototypeOf(attrs), Object.prototype);
+    assert.ok(Object.prototype.hasOwnProperty.call(attrs, "__proto__"));
+    assert.deepStrictEqual(attrs["__proto__"], { safe: true });
+    assert.deepStrictEqual(Object.keys(attrs).sort(), ["__proto__", "mode"]);
+    assert.strictEqual(attrs.mode, "warm");
+    assert.strictEqual(initialAttrs.brightness, 100);
+
+    assert.throws(() => {
+      conn.mockEvent("subscribe_entities", {
+        c: { [MOCK_LIGHT.entity_id]: { "-": { a: 123 as any } } },
+      });
+    }, TypeError);
+    assert.strictEqual(states.length, 2);
+  });
+
+  it("should skip no-op incremental updates but publish empty snapshots on replace", () => {
+    const coll = entityStatesColl(conn);
+    const states: any[] = [];
+    coll.subscribe((state) => states.push(state));
+
+    conn.mockEvent("subscribe_entities", {});
+    assert.strictEqual(states.length, 1);
+    assert.deepStrictEqual(coll.state, {});
+
+    conn.mockEvent("subscribe_entities", {
+      a: {
+        [MOCK_LIGHT.entity_id]: modernEntity(MOCK_LIGHT.entity_id, "on", 1),
+      },
+      c: {},
+    });
+    const prevState = coll.state;
+
+    conn.mockEvent("subscribe_entities", {});
+    conn.mockEvent("subscribe_entities", { a: {}, r: [], c: {} });
+    conn.mockEvent("subscribe_entities", { r: ["sensor.unknown"] });
+    assert.strictEqual(states.length, 2);
+    assert.strictEqual(coll.state, prevState);
+
+    const origWarn = console.warn;
+    const warnings: any[][] = [];
+    console.warn = (...args: any[]) => warnings.push(args);
+    try {
+      conn.mockEvent("subscribe_entities", {
+        c: { "sensor.unknown": { "+": { s: "on" } } },
+      });
+    } finally {
+      console.warn = origWarn;
+    }
+
+    assert.deepStrictEqual(warnings, [
+      ["Received state update for unknown entity", "sensor.unknown"],
+    ]);
+    assert.strictEqual(states.length, 2);
+    assert.strictEqual(coll.state, prevState);
   });
 });
