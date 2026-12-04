@@ -87,14 +87,11 @@ function updateAttributes(
   return next;
 }
 
-function processEvent(
-  store: Store<HassEntityStates>,
+function applyUpdates(
+  currentState: HassEntityStates | undefined,
   updates: StatesUpdates,
-  replace: boolean,
+  state?: HassEntityStates,
 ) {
-  let state: HassEntityStates | undefined = replace ? {} : undefined;
-  const currentState = replace ? undefined : store.state;
-
   if (updates.a) {
     for (const entityId in updates.a) {
       if (!hasOwn.call(updates.a, entityId)) continue;
@@ -176,19 +173,37 @@ function processEvent(
       state[entityId] = entityState;
     }
   }
-
-  if (state) {
-    store.setState(state, true);
-  }
+  return state;
 }
+
+export type EntityStatesCollectionOptions = {
+  /**
+   * Apply all messages handled before the next microtask (in browsers, one
+   * websocket frame) to one copy of the states and call subscribers once for
+   * them. Subscribers then miss a change that is undone within that batch. The
+   * store state is still updated for every message, in place until the batch
+   * is published. Applies when the collection is created.
+   */
+  batchUpdates?: boolean;
+};
 
 const subscribeUpdates = async (
   conn: Connection,
   store: Store<HassEntityStates>,
+  batchUpdates: boolean,
 ) => {
   let replace = true;
+  let pending: HassEntityStates | undefined;
   const markReplace = () => {
     replace = true;
+  };
+  const flush = () => {
+    const state = pending!;
+    pending = undefined;
+    // The collection was torn down meanwhile: don't bring the old states back.
+    if (store.state === state) {
+      store.setState(state, true);
+    }
   };
 
   conn.addEventListener("ready", markReplace);
@@ -196,8 +211,25 @@ const subscribeUpdates = async (
   try {
     const unsub = await conn.subscribeMessage<StatesUpdates>(
       (ev) => {
-        processEvent(store, ev, replace);
+        const state = applyUpdates(
+          replace ? undefined : store.state,
+          ev,
+          replace ? {} : pending,
+        );
         replace = false;
+        if (!state) return;
+        if (!batchUpdates) {
+          store.setState(state, true);
+          return;
+        }
+        if (state !== pending) {
+          const scheduleFlush = !pending;
+          pending = state;
+          store.setState(pending, true, false);
+          if (scheduleFlush) {
+            Promise.resolve().then(flush);
+          }
+        }
       },
       {
         type: "subscribe_entities",
@@ -252,20 +284,47 @@ const legacySubscribeUpdates = (
     "state_changed",
   );
 
-export const entityStatesColl = (conn: Connection) =>
-  atLeastHaVersion(conn.haVersion, 2022, 4, 0)
-    ? getCollection(conn, "_ent", undefined, subscribeUpdates)
-    : getCollection(
-        conn,
-        "_ent",
-        legacyFetchEntityStates,
-        legacySubscribeUpdates,
-      );
+const createdWithBatchUpdates = new WeakMap<object, boolean>();
+
+export const entityStatesColl = (
+  conn: Connection,
+  options?: EntityStatesCollectionOptions,
+) => {
+  if (!atLeastHaVersion(conn.haVersion, 2022, 4, 0)) {
+    return getCollection(
+      conn,
+      "_ent",
+      legacyFetchEntityStates,
+      legacySubscribeUpdates,
+    );
+  }
+  const batchUpdates = options?.batchUpdates ?? false;
+  const exists = "_ent" in conn;
+  const coll = getCollection<HassEntityStates>(
+    conn,
+    "_ent",
+    undefined,
+    (conn, store) => subscribeUpdates(conn, store, batchUpdates),
+  );
+  if (!exists) {
+    createdWithBatchUpdates.set(coll, batchUpdates);
+  } else if (
+    options?.batchUpdates !== undefined &&
+    createdWithBatchUpdates.has(coll) &&
+    createdWithBatchUpdates.get(coll) !== batchUpdates
+  ) {
+    console.warn(
+      `Entity states collection already exists with batchUpdates: ${createdWithBatchUpdates.get(coll)}, ignoring batchUpdates: ${batchUpdates}`,
+    );
+  }
+  return coll;
+};
 
 export const subscribeEntityStates = (
   conn: Connection,
   onChange: (state: HassEntityStates) => void,
-): UnsubscribeFunc => entityStatesColl(conn).subscribe(onChange);
+  options?: EntityStatesCollectionOptions,
+): UnsubscribeFunc => entityStatesColl(conn, options).subscribe(onChange);
 
 /** @deprecated Use entityStatesColl */
 export const entitiesColl = entityStatesColl;

@@ -231,6 +231,14 @@ await coll.refresh();
 coll.subscribe((states) => console.log(states));
 ```
 
+By default, your callback is called for every state message. Pass `{ batchUpdates: true }` to apply all messages that are handled before the next microtask (in browsers, one websocket frame) at once and call your callback once for them. This saves a copy of all states per message, but your callback can miss a change that is undone within the same batch, like a light that turns off and on again. `coll.state` is still updated for every message. The option only applies when the collection is created, so pass it on the first call for a connection.
+
+```javascript
+subscribeEntityStates(conn, (states) => console.log("New states!", states), {
+  batchUpdates: true,
+});
+```
+
 ### Config
 
 You can subscribe to the config of Home Assistant. Config can change when either a component gets loaded.
