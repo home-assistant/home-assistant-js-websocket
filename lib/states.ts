@@ -44,11 +44,60 @@ interface StatesUpdates {
   c: Record<string, EntityDiff>;
 }
 
-function applyUpdates(state: HassEntityStates, updates: StatesUpdates) {
+const hasOwn = Object.prototype.hasOwnProperty;
+
+function copyAttributes(
+  target: Record<string, any>,
+  source: Record<string, any> | undefined,
+  removed: Set<string>,
+) {
+  if (!source) return;
+  for (const key in source) {
+    if (!hasOwn.call(source, key) || removed.has(key)) continue;
+    if (key === "__proto__") {
+      Object.defineProperty(target, key, {
+        value: source[key],
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    } else {
+      target[key] = source[key];
+    }
+  }
+}
+
+function updateAttributes(
+  current: Record<string, any>,
+  toAdd?: Record<string, any>,
+  toRemove?: string[],
+): Record<string, any> {
+  if (!toRemove) {
+    return toAdd ? { ...current, ...toAdd } : current;
+  }
+
+  const removed = new Set<string>();
+  for (const key of toRemove) {
+    removed.add(String(key));
+  }
+
+  const next: Record<string, any> = {};
+  copyAttributes(next, current, removed);
+  copyAttributes(next, toAdd, removed);
+  return next;
+}
+
+function applyUpdates(
+  currentState: HassEntityStates | undefined,
+  updates: StatesUpdates,
+  state?: HassEntityStates,
+) {
   if (updates.a) {
     for (const entityId in updates.a) {
+      if (!hasOwn.call(updates.a, entityId)) continue;
+      if (!state) state = { ...currentState };
       const newState = updates.a[entityId];
-      let last_changed = new Date(newState.lc * 1000).toISOString();
+      const last_changed = new Date(newState.lc * 1000).toISOString();
       state[entityId] = {
         entity_id: entityId,
         state: newState.s,
@@ -67,13 +116,20 @@ function applyUpdates(state: HassEntityStates, updates: StatesUpdates) {
 
   if (updates.r) {
     for (const entityId of updates.r) {
-      delete state[entityId];
+      const target = state || currentState;
+      if (target && hasOwn.call(target, entityId)) {
+        if (!state) state = { ...currentState };
+        delete state[entityId];
+      }
     }
   }
 
   if (updates.c) {
     for (const entityId in updates.c) {
-      let entityState = state[entityId];
+      if (!hasOwn.call(updates.c, entityId)) continue;
+      const target = state || currentState;
+      let entityState =
+        target && hasOwn.call(target, entityId) ? target[entityId] : undefined;
 
       if (!entityState) {
         console.warn("Received state update for unknown entity", entityId);
@@ -83,10 +139,6 @@ function applyUpdates(state: HassEntityStates, updates: StatesUpdates) {
       entityState = { ...entityState };
 
       const { "+": toAdd, "-": toRemove } = updates.c[entityId];
-      const attributesChanged = toAdd?.a || toRemove?.a;
-      const attributes = attributesChanged
-        ? { ...entityState.attributes }
-        : entityState.attributes;
 
       if (toAdd) {
         if (toAdd.s !== undefined) {
@@ -106,24 +158,30 @@ function applyUpdates(state: HassEntityStates, updates: StatesUpdates) {
         } else if (toAdd.lu) {
           entityState.last_updated = new Date(toAdd.lu * 1000).toISOString();
         }
-        if (toAdd.a) {
-          Object.assign(attributes, toAdd.a);
-        }
       }
-      if (toRemove?.a) {
-        for (const key of toRemove.a) {
-          delete attributes[key];
-        }
+      const addedAttrs = toAdd?.a;
+      const removedAttrs = toRemove?.a;
+      if (addedAttrs || removedAttrs) {
+        entityState.attributes = updateAttributes(
+          entityState.attributes,
+          addedAttrs,
+          removedAttrs,
+        );
       }
-      if (attributesChanged) {
-        entityState.attributes = attributes;
-      }
+      if (!state) state = { ...currentState };
       state[entityId] = entityState;
     }
   }
+  return state;
 }
 
 export type EntityStatesCollectionOptions = {
+  /**
+   * Apply messages handled before the next microtask as one update.
+   * The store state is still updated for every message.
+   * Applies when the collection is created.
+   */
+  batchUpdates?: boolean;
   /**
    * Minimum interval in ms between subscriber notifications, or a getter
    * returning it. `0` batches same-task messages into one microtask; `Infinity`
@@ -204,27 +262,27 @@ const subscribeUpdates = async (
     conn.removeEventListener("ready", markReplace);
     if (flushers.get(conn) === flush) flushers.delete(conn);
   };
-
   conn.addEventListener("ready", markReplace);
   if (throttleMs !== undefined) flushers.set(conn, flush);
 
   try {
     const unsub = await conn.subscribeMessage<StatesUpdates>(
       (ev) => {
+        const isReplace = replace;
+        const state = applyUpdates(
+          isReplace ? undefined : store.state,
+          ev,
+          isReplace ? {} : pending,
+        );
+        replace = false;
+        if (!state) return;
         if (throttleMs === undefined) {
-          const state = replace ? {} : { ...store.state };
-          applyUpdates(state, ev);
-          replace = false;
           store.setState(state, true);
           return;
         }
 
-        const isReplace = replace;
-        const next = pending ?? (isReplace ? {} : { ...store.state });
-        applyUpdates(next, ev);
-        if (!pending) {
-          pending = next;
-          replace = false;
+        if (state !== pending) {
+          pending = state;
           store.setState(pending, true, false);
         }
 
@@ -307,6 +365,7 @@ const createdWithThrottleMs = new WeakMap<
   object,
   EntityStatesCollectionOptions["throttleMs"]
 >();
+const createdWithBatchUpdates = new WeakMap<object, boolean>();
 
 export const entityStatesColl = (
   conn: Connection,
@@ -321,15 +380,22 @@ export const entityStatesColl = (
     );
   }
   const throttleMs = options?.throttleMs;
+  const batchUpdates = options?.batchUpdates ?? false;
   const exists = "_ent" in conn;
   const coll = getCollection<HassEntityStates>(
     conn,
     "_ent",
     undefined,
-    (conn, store) => subscribeUpdates(conn, store, throttleMs),
+    (conn, store) =>
+      subscribeUpdates(
+        conn,
+        store,
+        throttleMs ?? (batchUpdates ? 0 : undefined),
+      ),
   );
   if (!exists) {
     createdWithThrottleMs.set(coll, throttleMs);
+    createdWithBatchUpdates.set(coll, batchUpdates);
   } else if (
     throttleMs !== undefined &&
     createdWithThrottleMs.has(coll) &&
@@ -337,6 +403,16 @@ export const entityStatesColl = (
   ) {
     console.warn(
       "Entity states collection already exists with a different throttleMs option, ignoring new throttleMs",
+    );
+  }
+  if (
+    exists &&
+    options?.batchUpdates !== undefined &&
+    createdWithBatchUpdates.has(coll) &&
+    createdWithBatchUpdates.get(coll) !== batchUpdates
+  ) {
+    console.warn(
+      `Entity states collection already exists with batchUpdates: ${createdWithBatchUpdates.get(coll)}, ignoring batchUpdates: ${batchUpdates}`,
     );
   }
   return coll;
