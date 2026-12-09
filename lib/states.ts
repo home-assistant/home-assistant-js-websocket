@@ -102,6 +102,16 @@ export type EntityStatesListener = (
   change: EntityStatesChange,
 ) => void;
 
+export type EntityStatesStoreOptions = {
+  /**
+   * Apply all messages handled before the next microtask (in browsers, one
+   * websocket frame) and notify listeners once for them. Listeners can then
+   * miss a change that is undone within that batch. `store.states` is still
+   * updated for every message. Applies when the store is created.
+   */
+  batchUpdates?: boolean;
+};
+
 export interface EntityStatesStore {
   /** Single persistent Map mutated in place. Values are immutable HassEntityState objects. */
   readonly states: ReadonlyMap<string, HassEntityState>;
@@ -174,9 +184,15 @@ interface ListenerEntry {
   initialTimer?: ReturnType<typeof setTimeout>;
 }
 
-const stores = new WeakMap<Connection, EntityStatesStore>();
+const stores = new WeakMap<
+  Connection,
+  { store: EntityStatesStore; batchUpdates: boolean }
+>();
 
-const createEntityStatesStore = (conn: Connection): EntityStatesStore => {
+const createEntityStatesStore = (
+  conn: Connection,
+  batchUpdates: boolean,
+): EntityStatesStore => {
   const states = new Map<string, HassEntityState>();
   const listeners = new Set<ListenerEntry>();
   let ready = false;
@@ -207,7 +223,12 @@ const createEntityStatesStore = (conn: Connection): EntityStatesStore => {
     }
   };
 
-  const scheduleFlush = () => {
+  const publish = () => {
+    if (!batchReplace && !batchChanged.size) return;
+    if (!batchUpdates) {
+      flush();
+      return;
+    }
     if (flushScheduled) return;
     flushScheduled = true;
     Promise.resolve().then(flush);
@@ -219,7 +240,6 @@ const createEntityStatesStore = (conn: Connection): EntityStatesStore => {
     ready = true;
     batchReplace = true;
     if (batchChanged.size) batchChanged = new Map();
-    scheduleFlush();
   };
 
   const set = (entityId: string, next: HassEntityState) => {
@@ -227,7 +247,6 @@ const createEntityStatesStore = (conn: Connection): EntityStatesStore => {
       batchChanged.set(entityId, states.get(entityId));
     }
     states.set(entityId, next);
-    scheduleFlush();
   };
 
   const remove = (entityId: string) => {
@@ -236,7 +255,6 @@ const createEntityStatesStore = (conn: Connection): EntityStatesStore => {
       batchChanged.set(entityId, states.get(entityId));
     }
     states.delete(entityId);
-    scheduleFlush();
   };
 
   const applyUpdates = (updates: StatesUpdates) => {
@@ -263,6 +281,7 @@ const createEntityStatesStore = (conn: Connection): EntityStatesStore => {
         set(entityId, applyDiff(current, updates.c[entityId]));
       }
     }
+    publish();
   };
 
   const markReplace = () => {
@@ -290,6 +309,7 @@ const createEntityStatesStore = (conn: Connection): EntityStatesStore => {
           for (const state of result) {
             states.set(state.entity_id, state);
           }
+          publish();
         },
         (err: unknown) => {
           if (conn.connected) throw err;
@@ -303,6 +323,7 @@ const createEntityStatesStore = (conn: Connection): EntityStatesStore => {
       } else {
         remove(entity_id);
       }
+      publish();
     }, "state_changed");
     if (gen !== generation) {
       void unsub();
@@ -380,11 +401,25 @@ const createEntityStatesStore = (conn: Connection): EntityStatesStore => {
   };
 };
 
-export const getEntityStatesStore = (conn: Connection): EntityStatesStore => {
-  let store = stores.get(conn);
-  if (!store) {
-    store = createEntityStatesStore(conn);
-    stores.set(conn, store);
+export const getEntityStatesStore = (
+  conn: Connection,
+  options?: EntityStatesStoreOptions,
+): EntityStatesStore => {
+  let entry = stores.get(conn);
+  if (!entry) {
+    const batchUpdates = options?.batchUpdates ?? false;
+    entry = {
+      store: createEntityStatesStore(conn, batchUpdates),
+      batchUpdates,
+    };
+    stores.set(conn, entry);
+  } else if (
+    options?.batchUpdates !== undefined &&
+    entry.batchUpdates !== options.batchUpdates
+  ) {
+    console.warn(
+      `Entity states store already exists with batchUpdates: ${entry.batchUpdates}, ignoring batchUpdates: ${options.batchUpdates}`,
+    );
   }
-  return store;
+  return entry.store;
 };

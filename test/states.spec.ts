@@ -1,6 +1,9 @@
 import * as assert from "assert";
 
-import { getEntityStatesStore } from "../dist/states.js";
+import {
+  type EntityStatesStoreOptions,
+  getEntityStatesStore,
+} from "../dist/states.js";
 import { MockConnection } from "./util.ts";
 
 const MOCK_LIGHT = {
@@ -38,13 +41,13 @@ const modernState = (entity_id: string, state: string, lc: number) => ({
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-const record = (conn: MockConnection) => {
+const record = (conn: MockConnection, options?: EntityStatesStoreOptions) => {
   const calls: {
     replace: boolean;
     changed: Map<string, any>;
     ids: string[];
   }[] = [];
-  const store = getEntityStatesStore(conn);
+  const store = getEntityStatesStore(conn, options);
   const unsub = store.subscribe((states, change) =>
     calls.push({
       replace: change.replace,
@@ -84,16 +87,18 @@ describe("getEntityStatesStore legacy", () => {
       data: { entity_id: "switch.ac", new_state: null },
     });
     assert.strictEqual(store.states.get("light.kitchen"), newLight);
-    await 0;
-    assert.strictEqual(calls.length, 2);
-    assert.deepStrictEqual(calls[1], {
-      replace: false,
-      changed: new Map<string, any>([
-        ["light.kitchen", MOCK_LIGHT],
-        ["switch.ac", MOCK_SWITCH],
-      ]),
-      ids: ["light.kitchen"],
-    });
+    assert.deepStrictEqual(calls.slice(1), [
+      {
+        replace: false,
+        changed: new Map<string, any>([["light.kitchen", MOCK_LIGHT]]),
+        ids: ["light.kitchen", "switch.ac"],
+      },
+      {
+        replace: false,
+        changed: new Map<string, any>([["switch.ac", MOCK_SWITCH]]),
+        ids: ["light.kitchen"],
+      },
+    ]);
   });
 });
 
@@ -109,28 +114,61 @@ describe("getEntityStatesStore", () => {
     assert.strictEqual(getEntityStatesStore(conn), getEntityStatesStore(conn));
   });
 
-  it("publishes the initial snapshot", async () => {
+  it("publishes every message by default, including on -> off -> on in one task", () => {
     const { store, calls } = record(conn);
     assert.strictEqual(store.ready, false);
     conn.mockEvent("subscribe_entities", {
       a: { "light.kitchen": modernEntity("on", 1) },
     });
     assert.strictEqual(store.ready, true);
-    assert.deepStrictEqual(
-      store.states.get("light.kitchen"),
-      modernState("light.kitchen", "on", 1),
-    );
-    assert.strictEqual(calls.length, 0);
-    await 0;
+    const sOn = store.states.get("light.kitchen");
+
+    conn.mockEvent("subscribe_entities", {
+      c: { "light.kitchen": { "+": { s: "off", lc: 2 } } },
+    });
+    const sOff = store.states.get("light.kitchen");
+
+    conn.mockEvent("subscribe_entities", {
+      c: { "light.kitchen": { "+": { s: "on", lc: 3 } } },
+    });
+
     assert.deepStrictEqual(calls, [
       { replace: true, changed: new Map(), ids: ["light.kitchen"] },
+      {
+        replace: false,
+        changed: new Map([["light.kitchen", sOn]]),
+        ids: ["light.kitchen"],
+      },
+      {
+        replace: false,
+        changed: new Map([["light.kitchen", sOff]]),
+        ids: ["light.kitchen"],
+      },
     ]);
+    assert.strictEqual(store.states.get("light.kitchen")!.state, "on");
   });
 
-  it("publishes an empty snapshot", async () => {
+  it("warns when batchUpdates does not match the existing store", () => {
+    const warn = console.warn;
+    const warnings: unknown[][] = [];
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args);
+    };
+    try {
+      getEntityStatesStore(conn, { batchUpdates: true });
+      getEntityStatesStore(conn);
+      getEntityStatesStore(conn, { batchUpdates: true });
+      assert.strictEqual(warnings.length, 0);
+      getEntityStatesStore(conn, { batchUpdates: false });
+      assert.strictEqual(warnings.length, 1);
+    } finally {
+      console.warn = warn;
+    }
+  });
+
+  it("publishes an empty snapshot", () => {
     const { store, calls } = record(conn);
     conn.mockEvent("subscribe_entities", {});
-    await 0;
     assert.strictEqual(store.ready, true);
     assert.deepStrictEqual(calls, [
       { replace: true, changed: new Map(), ids: [] },
@@ -174,11 +212,13 @@ describe("getEntityStatesStore", () => {
     assert.strictEqual(light!.state, "on");
   });
 
-  it("batches messages within a microtask and keeps the oldest previous state", async () => {
-    const { store, calls } = record(conn);
+  it("batches messages within a microtask and keeps the oldest previous state when batchUpdates is true", async () => {
+    const { store, calls } = record(conn, { batchUpdates: true });
     conn.mockEvent("subscribe_entities", {
       a: { "light.kitchen": modernEntity("v0", 1) },
     });
+    assert.strictEqual(store.ready, true);
+    assert.strictEqual(calls.length, 0);
     await 0;
     const v0 = store.states.get("light.kitchen");
 
@@ -190,6 +230,7 @@ describe("getEntityStatesStore", () => {
       c: { "light.kitchen": { "+": { s: "v2" } } },
     });
     assert.strictEqual(store.states.get("light.kitchen")!.state, "v2");
+    assert.strictEqual(calls.length, 1);
     await 0;
 
     assert.strictEqual(calls.length, 2);
@@ -225,7 +266,7 @@ describe("getEntityStatesStore", () => {
   });
 
   it("replaces states after reconnect, discarding a pending batch", async () => {
-    const { store, calls } = record(conn);
+    const { store, calls } = record(conn, { batchUpdates: true });
     conn.mockEvent("subscribe_entities", {
       a: {
         "light.kitchen": modernEntity("on", 1),
@@ -259,7 +300,7 @@ describe("getEntityStatesStore", () => {
   });
 
   it("tears down immediately after the last unsubscribe and ignores late messages", async () => {
-    const { store, calls, unsub } = record(conn);
+    const { store, calls, unsub } = record(conn, { batchUpdates: true });
     conn.mockEvent("subscribe_entities", {
       a: { "light.kitchen": modernEntity("on", 1) },
     });
@@ -333,7 +374,7 @@ describe("getEntityStatesStore", () => {
   });
 
   it("does not duplicate replace for a subscriber joining during a pending snapshot", async () => {
-    record(conn);
+    record(conn, { batchUpdates: true });
     conn.mockEvent("subscribe_entities", {
       a: { "light.kitchen": modernEntity("on", 1) },
     });
@@ -345,7 +386,7 @@ describe("getEntityStatesStore", () => {
   });
 
   it("rebuilds attributes on removal, lets toRemove win, preserves __proto__ and recovers from a throw", async () => {
-    const { store, calls } = record(conn);
+    const { store, calls } = record(conn, { batchUpdates: true });
     const initialAttrs = JSON.parse(
       '{"brightness":100,"color":"red","__proto__":{"safe":true}}',
     );

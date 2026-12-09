@@ -210,20 +210,20 @@ conn.removeEventListener("ready", eventHandler);
 
 `getEntityStatesStore(conn)` returns the entity states store for a connection. It holds a single `Map` of entity states keyed by `entity_id`. The library updates this `Map` in place as messages arrive. The state objects in it are never changed; an update replaces the object.
 
-Listeners are called once per microtask (in browsers, one websocket frame) with the `Map` and a description of the change:
+Listeners are called with the `Map` and a description of the change:
 
 - `replace: true`: the initial snapshot or a reconnect replaced all states.
-- `changed`: the entities changed in this batch, mapped to their previous state, or `undefined` if they were added. If `states.has(entityId)` is false, the entity was removed.
-
-A listener can miss a change that is undone within the same batch, like a light that turns off and on again.
+- `changed`: the entities changed in this update, mapped to their previous state, or `undefined` if they were added. If `states.has(entityId)` is false, the entity was removed.
 
 `subscribe` returns an unsubscribe function. A listener that subscribes after the states have loaded is called with `replace: true` shortly after subscribing.
+
+By default, listeners are called for every state message. Pass `{ batchUpdates: true }` to apply all messages handled before the next microtask (in browsers, one websocket frame) and notify listeners once for them. A batched listener can miss a change that is undone within the same batch, like a light that turns off and on again. `store.states` is still updated for every message. The option only applies when the store is created, so pass it on the first call for a connection.
 
 ```javascript
 import { getEntityStatesStore } from "home-assistant-js-websocket";
 
 // conn is the connection from earlier.
-const store = getEntityStatesStore(conn);
+const store = getEntityStatesStore(conn, { batchUpdates: true });
 
 const unsub = store.subscribe((states, { replace, changed }) => {
   if (replace) {
