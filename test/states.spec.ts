@@ -58,6 +58,10 @@ describe("getEntityStatesStore", () => {
     conn.haVersion = "2022.4.0";
   });
 
+  afterEach(() => {
+    conn.fireEvent("disconnected");
+  });
+
   it("caches one store per connection", () => {
     assert.strictEqual(getEntityStatesStore(conn), getEntityStatesStore(conn));
   });
@@ -247,7 +251,7 @@ describe("getEntityStatesStore", () => {
     );
   });
 
-  it("tears down immediately after the last unsubscribe and ignores late messages", async () => {
+  it("tears down after the last unsubscribe and ignores late messages", async () => {
     const { store, calls, unsub } = record(conn, { batchUpdates: true });
     conn.mockEvent("subscribe_entities", {
       a: { "light.kitchen": modernEntity("on", 1) },
@@ -258,6 +262,7 @@ describe("getEntityStatesStore", () => {
       c: { "light.kitchen": { "+": { s: "off" } } },
     });
     unsub();
+    conn.fireEvent("disconnected");
     assert.strictEqual(store.ready, false);
     assert.strictEqual(store.states.size, 0);
 
@@ -278,6 +283,19 @@ describe("getEntityStatesStore", () => {
     assert.deepStrictEqual(next.calls, [
       { replace: true, changed: new Map(), ids: ["switch.ac"] },
     ]);
+  });
+
+  it("keeps the subscription when resubscribing within the grace period", () => {
+    const { store, unsub } = record(conn);
+    conn.mockEvent("subscribe_entities", {
+      a: { "light.kitchen": modernEntity("on", 1) },
+    });
+    unsub();
+    const second = record(conn);
+    conn.fireEvent("disconnected");
+    assert.strictEqual(store.ready, true);
+    assert.strictEqual(store.states.size, 1);
+    second.unsub();
   });
 
   it("notifies late subscribers async and not after an early unsubscribe", async () => {
@@ -392,6 +410,10 @@ describe("subscribeEntityStates (deprecated wrapper)", () => {
   beforeEach(() => {
     conn = new MockConnection();
     conn.haVersion = "2022.4.0";
+  });
+
+  afterEach(() => {
+    conn.fireEvent("disconnected");
   });
 
   it("publishes immutable records for snapshot, add, change and remove", () => {

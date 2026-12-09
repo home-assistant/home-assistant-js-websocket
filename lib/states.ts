@@ -119,6 +119,8 @@ export interface EntityStatesStore {
   subscribe(listener: EntityStatesListener): UnsubscribeFunc;
 }
 
+const UNSUB_GRACE_PERIOD = 5000;
+
 const EMPTY_MAP: ReadonlyMap<string, HassEntityState | undefined> = new Map();
 
 const toState = (entityId: string, newState: EntityState): HassEntityState => {
@@ -201,6 +203,7 @@ const createEntityStatesStore = (
   let batchChanged = new Map<string, HassEntityState | undefined>();
   let flushScheduled = false;
   let unsubProm: Promise<() => Promise<void>> | undefined;
+  let unsubTimer: ReturnType<typeof setTimeout> | undefined;
 
   const flush = () => {
     flushScheduled = false;
@@ -290,6 +293,7 @@ const createEntityStatesStore = (
     const gen = ++generation;
     replaceNext = true;
     conn.addEventListener("ready", markReplace);
+    conn.addEventListener("disconnected", handleDisconnect);
     unsubProm = conn.subscribeMessage<StatesUpdates>(
       (updates) => {
         if (gen === generation) applyUpdates(updates);
@@ -302,14 +306,23 @@ const createEntityStatesStore = (
   };
 
   const teardown = () => {
+    unsubTimer = undefined;
     generation++;
     unsubProm?.then((unsub) => unsub()).catch(() => undefined);
     unsubProm = undefined;
     conn.removeEventListener("ready", markReplace);
+    conn.removeEventListener("disconnected", handleDisconnect);
     states.clear();
     ready = false;
     batchReplace = false;
     if (batchChanged.size) batchChanged = new Map();
+  };
+
+  const handleDisconnect = () => {
+    if (unsubTimer !== undefined) {
+      clearTimeout(unsubTimer);
+      teardown();
+    }
   };
 
   return {
@@ -324,7 +337,12 @@ const createEntityStatesStore = (
       };
       listeners.add(entry);
       if (listeners.size === 1) {
-        setup();
+        if (unsubTimer !== undefined) {
+          clearTimeout(unsubTimer);
+          unsubTimer = undefined;
+        } else {
+          setup();
+        }
       }
 
       if (!entry.initialized) {
@@ -341,7 +359,7 @@ const createEntityStatesStore = (
         if (!listeners.delete(entry)) return;
         clearTimeout(entry.initialTimer);
         if (!listeners.size) {
-          teardown();
+          unsubTimer = setTimeout(teardown, UNSUB_GRACE_PERIOD);
         }
       };
     },
