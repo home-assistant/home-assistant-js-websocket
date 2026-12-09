@@ -6,16 +6,6 @@ import {
 } from "../dist/states.js";
 import { MockConnection } from "./util.ts";
 
-const MOCK_LIGHT = {
-  entity_id: "light.kitchen",
-  state: "on",
-};
-
-const MOCK_SWITCH = {
-  entity_id: "switch.ac",
-  state: "off",
-};
-
 const MOCK_CONTEXT = {
   id: "abc123",
   parent_id: null,
@@ -57,50 +47,6 @@ const record = (conn: MockConnection, options?: EntityStatesStoreOptions) => {
   );
   return { store, calls, unsub };
 };
-
-describe("getEntityStatesStore legacy", () => {
-  let conn: MockConnection;
-
-  beforeEach(() => {
-    conn = new MockConnection();
-    conn.haVersion = "2022.3.0";
-    conn.mockResponse("get_states", [MOCK_LIGHT, MOCK_SWITCH]);
-  });
-
-  it("loads states and applies state_changed events", async () => {
-    const { store, calls } = record(conn);
-    await tick();
-    assert.strictEqual(store.ready, true);
-    assert.deepStrictEqual(calls, [
-      {
-        replace: true,
-        changed: new Map(),
-        ids: ["light.kitchen", "switch.ac"],
-      },
-    ]);
-
-    const newLight = { entity_id: "light.kitchen", state: "off" };
-    conn.mockEvent("state_changed", {
-      data: { entity_id: "light.kitchen", new_state: newLight },
-    });
-    conn.mockEvent("state_changed", {
-      data: { entity_id: "switch.ac", new_state: null },
-    });
-    assert.strictEqual(store.states.get("light.kitchen"), newLight);
-    assert.deepStrictEqual(calls.slice(1), [
-      {
-        replace: false,
-        changed: new Map<string, any>([["light.kitchen", MOCK_LIGHT]]),
-        ids: ["light.kitchen", "switch.ac"],
-      },
-      {
-        replace: false,
-        changed: new Map<string, any>([["switch.ac", MOCK_SWITCH]]),
-        ids: ["light.kitchen"],
-      },
-    ]);
-  });
-});
 
 describe("getEntityStatesStore", () => {
   let conn: MockConnection;

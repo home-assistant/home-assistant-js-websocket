@@ -1,13 +1,6 @@
-import {
-  Context,
-  HassEntityState,
-  StateChangedEvent,
-  UnsubscribeFunc,
-} from "./types.js";
+import { Context, HassEntityState, UnsubscribeFunc } from "./types.js";
 import { Connection } from "./connection.js";
 import { isConnectionLost } from "./errors.js";
-import { getStates } from "./commands.js";
-import { atLeastHaVersion } from "./util.js";
 
 interface EntityState {
   /** state */
@@ -201,7 +194,7 @@ const createEntityStatesStore = (
   let batchReplace = false;
   let batchChanged = new Map<string, HassEntityState | undefined>();
   let flushScheduled = false;
-  let unsubProm: Promise<UnsubscribeFunc> | undefined;
+  let unsubProm: Promise<() => Promise<void>> | undefined;
 
   const flush = () => {
     flushScheduled = false;
@@ -211,8 +204,7 @@ const createEntityStatesStore = (
       : { replace: false, changed: batchChanged };
     if (!batchReplace) batchChanged = new Map();
     batchReplace = false;
-    for (const entry of [...listeners]) {
-      if (!listeners.has(entry)) continue;
+    for (const entry of listeners) {
       if (!entry.initialized) {
         if (!change.replace) continue;
         clearTimeout(entry.initialTimer);
@@ -288,64 +280,16 @@ const createEntityStatesStore = (
     replaceNext = true;
   };
 
-  const subscribeUpdates = async (gen: number) => {
-    const unsub = await conn.subscribeMessage<StatesUpdates>(
+  const setup = () => {
+    const gen = ++generation;
+    replaceNext = true;
+    conn.addEventListener("ready", markReplace);
+    unsubProm = conn.subscribeMessage<StatesUpdates>(
       (updates) => {
         if (gen === generation) applyUpdates(updates);
       },
       { type: "subscribe_entities" },
     );
-    return () => {
-      void unsub();
-    };
-  };
-
-  const legacySubscribeUpdates = async (gen: number) => {
-    const fetchStates = () =>
-      getStates(conn).then(
-        (result) => {
-          if (gen !== generation) return;
-          beginReplace();
-          for (const state of result) {
-            states.set(state.entity_id, state);
-          }
-          publish();
-        },
-        (err: unknown) => {
-          if (conn.connected) throw err;
-        },
-      );
-    const unsub = await conn.subscribeEvents<StateChangedEvent>((ev) => {
-      if (gen !== generation || !ready) return;
-      const { entity_id, new_state } = ev.data;
-      if (new_state) {
-        set(new_state.entity_id, new_state);
-      } else {
-        remove(entity_id);
-      }
-      publish();
-    }, "state_changed");
-    if (gen !== generation) {
-      void unsub();
-      return () => undefined;
-    }
-    conn.addEventListener("ready", fetchStates);
-    fetchStates();
-    return () => {
-      conn.removeEventListener("ready", fetchStates);
-      void unsub();
-    };
-  };
-
-  const setup = () => {
-    const gen = ++generation;
-    replaceNext = true;
-    if (atLeastHaVersion(conn.haVersion, 2022, 4, 0)) {
-      conn.addEventListener("ready", markReplace);
-      unsubProm = subscribeUpdates(gen);
-    } else {
-      unsubProm = legacySubscribeUpdates(gen);
-    }
     unsubProm.catch((err: unknown) => {
       if (!isConnectionLost(err)) throw err;
     });
@@ -353,10 +297,7 @@ const createEntityStatesStore = (
 
   const teardown = () => {
     generation++;
-    unsubProm?.then(
-      (unsub) => unsub(),
-      () => undefined,
-    );
+    unsubProm?.then((unsub) => unsub()).catch(() => undefined);
     unsubProm = undefined;
     conn.removeEventListener("ready", markReplace);
     states.clear();
