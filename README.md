@@ -34,7 +34,7 @@ To initialize a connection, you need an authentication token for the instance th
 import {
   getAuth,
   createConnection,
-  subscribeEntityStates,
+  getEntityStatesStore,
   ERR_HASS_HOST_REQUIRED,
 } from "home-assistant-js-websocket";
 
@@ -57,7 +57,7 @@ async function connect() {
     }
   }
   const connection = await createConnection({ auth });
-  subscribeEntityStates(connection, (ent) => console.log(ent));
+  getEntityStatesStore(connection).subscribe((states) => console.log(states));
 }
 
 connect();
@@ -208,36 +208,38 @@ conn.removeEventListener("ready", eventHandler);
 
 ### Entity states
 
-You can subscribe to the entity states of Home Assistant. Your callback will be called when the states are first loaded and on every change to the state of any entity after that. The callback will be called with a single object that contains the states keyed by entity_id. (`subscribeEntities` and `entitiesColl` remain available as deprecated aliases.)
+`getEntityStatesStore(conn)` returns the entity states store for a connection. It holds a single `Map` of entity states keyed by `entity_id`. The library updates this `Map` in place as messages arrive. The state objects in it are never changed; an update replaces the object.
 
-The function `subscribeEntityStates` will return an unsubscribe function.
+Listeners are called with the `Map` and a description of the change:
+
+- `replace: true`: the initial snapshot or a reconnect replaced all states.
+- `changed`: the entities changed in this update, mapped to their previous state, or `undefined` if they were added. If `states.has(entityId)` is false, the entity was removed.
+
+`subscribe` returns an unsubscribe function. A listener that subscribes after the states have loaded is called with `replace: true` shortly after subscribing.
+
+By default, listeners are called for every state message. Pass `{ batchUpdates: true }` to apply all messages handled before the next microtask (in browsers, one websocket frame) and notify listeners once for them. A batched listener can miss a change that is undone within the same batch, like a light that turns off and on again. `store.states` is still updated for every message. The option only applies when the store is created, so pass it on the first call for a connection.
 
 ```javascript
-import { subscribeEntityStates } from "home-assistant-js-websocket";
+import { getEntityStatesStore } from "home-assistant-js-websocket";
 
 // conn is the connection from earlier.
-subscribeEntityStates(conn, (states) => console.log("New states!", states));
-```
+const store = getEntityStatesStore(conn, { batchUpdates: true });
 
-You can also import the collection:
-
-```javascript
-import { entityStatesColl } from "home-assistant-js-websocket";
-
-// conn is the connection from earlier.
-const coll = entityStatesColl(conn);
-console.log(coll.state);
-await coll.refresh();
-coll.subscribe((states) => console.log(states));
-```
-
-By default, your callback is called for every state message. Pass `{ batchUpdates: true }` to apply all messages that are handled before the next microtask (in browsers, one websocket frame) at once and call your callback once for them. This saves a copy of all states per message, but your callback can miss a change that is undone within the same batch, like a light that turns off and on again. `coll.state` is still updated for every message. The option only applies when the collection is created, so pass it on the first call for a connection.
-
-```javascript
-subscribeEntityStates(conn, (states) => console.log("New states!", states), {
-  batchUpdates: true,
+const unsub = store.subscribe((states, { replace, changed }) => {
+  if (replace) {
+    console.log("All states", states);
+    return;
+  }
+  for (const [entityId, oldState] of changed) {
+    console.log(entityId, oldState, states.get(entityId));
+  }
 });
+
+// store.states is always current, and store.ready is true once loaded.
+console.log(store.ready, store.states.get("light.kitchen"));
 ```
+
+`subscribeEntityStates`, `entityStatesColl`, `subscribeEntities`, and `entitiesColl` remain available as deprecated wrappers on top of `getEntityStatesStore`. They only allocate plain state objects while they have active subscribers.
 
 ### Config
 
@@ -449,7 +451,7 @@ You will need to create your own auth object if you want to use this library wit
 import {
   Auth,
   createConnection,
-  subscribeEntityStates,
+  getEntityStatesStore,
   createLongLivedTokenAuth,
 } from "home-assistant-js-websocket";
 
@@ -460,7 +462,7 @@ import {
   );
 
   const connection = await createConnection({ auth });
-  subscribeEntityStates(connection, (entities) => console.log(entities));
+  getEntityStatesStore(connection).subscribe((states) => console.log(states));
 })();
 ```
 

@@ -1,14 +1,12 @@
-import { getCollection } from "./collection.js";
+import { Collection } from "./collection.js";
 import {
   Context,
+  HassEntityState,
   HassEntityStates,
-  StateChangedEvent,
   UnsubscribeFunc,
 } from "./types.js";
 import { Connection } from "./connection.js";
-import { Store } from "./store.js";
-import { getStates } from "./commands.js";
-import { atLeastHaVersion } from "./util.js";
+import { isConnectionLost } from "./errors.js";
 
 interface EntityState {
   /** state */
@@ -87,248 +85,423 @@ function updateAttributes(
   return next;
 }
 
-function applyUpdates(
-  currentState: HassEntityStates | undefined,
-  updates: StatesUpdates,
-  state?: HassEntityStates,
-) {
-  if (updates.a) {
-    for (const entityId in updates.a) {
-      if (!hasOwn.call(updates.a, entityId)) continue;
-      if (!state) state = { ...currentState };
-      const newState = updates.a[entityId];
-      const last_changed = new Date(newState.lc * 1000).toISOString();
-      state[entityId] = {
-        entity_id: entityId,
-        state: newState.s,
-        attributes: newState.a,
-        context:
-          typeof newState.c === "string"
-            ? { id: newState.c, parent_id: null, user_id: null }
-            : newState.c,
-        last_changed: last_changed,
-        last_updated: newState.lu
-          ? new Date(newState.lu * 1000).toISOString()
-          : last_changed,
-      };
-    }
-  }
-
-  if (updates.r) {
-    for (const entityId of updates.r) {
-      const target = state || currentState;
-      if (target && hasOwn.call(target, entityId)) {
-        if (!state) state = { ...currentState };
-        delete state[entityId];
-      }
-    }
-  }
-
-  if (updates.c) {
-    for (const entityId in updates.c) {
-      if (!hasOwn.call(updates.c, entityId)) continue;
-      const target = state || currentState;
-      let entityState =
-        target && hasOwn.call(target, entityId) ? target[entityId] : undefined;
-
-      if (!entityState) {
-        console.warn("Received state update for unknown entity", entityId);
-        continue;
-      }
-
-      entityState = { ...entityState };
-
-      const { "+": toAdd, "-": toRemove } = updates.c[entityId];
-
-      if (toAdd) {
-        if (toAdd.s !== undefined) {
-          entityState.state = toAdd.s;
-        }
-        if (toAdd.c) {
-          if (typeof toAdd.c === "string") {
-            entityState.context = { ...entityState.context, id: toAdd.c };
-          } else {
-            entityState.context = { ...entityState.context, ...toAdd.c };
-          }
-        }
-        if (toAdd.lc) {
-          entityState.last_updated = entityState.last_changed = new Date(
-            toAdd.lc * 1000,
-          ).toISOString();
-        } else if (toAdd.lu) {
-          entityState.last_updated = new Date(toAdd.lu * 1000).toISOString();
-        }
-      }
-      const addedAttrs = toAdd?.a;
-      const removedAttrs = toRemove?.a;
-      if (addedAttrs || removedAttrs) {
-        entityState.attributes = updateAttributes(
-          entityState.attributes,
-          addedAttrs,
-          removedAttrs,
-        );
-      }
-      if (!state) state = { ...currentState };
-      state[entityId] = entityState;
-    }
-  }
-  return state;
+export interface EntityStatesChange {
+  /** Initial snapshot or reconnect: all entries were replaced. */
+  replace: boolean;
+  /**
+   * Entities touched in this batch, mapped to their previous HassEntityState
+   * (or undefined if newly added). Empty when replace is true.
+   * For removals, states.has(id) is false and the value is the last HassEntityState.
+   */
+  changed: ReadonlyMap<string, HassEntityState | undefined>;
 }
 
-export type EntityStatesCollectionOptions = {
+export type EntityStatesListener = (
+  states: ReadonlyMap<string, HassEntityState>,
+  change: EntityStatesChange,
+) => void;
+
+export type EntityStatesStoreOptions = {
   /**
    * Apply all messages handled before the next microtask (in browsers, one
-   * websocket frame) to one copy of the states and call subscribers once for
-   * them. Subscribers then miss a change that is undone within that batch. The
-   * store state is still updated for every message, in place until the batch
-   * is published. Applies when the collection is created.
+   * websocket frame) and notify listeners once for them. Listeners can then
+   * miss a change that is undone within that batch. `store.states` is still
+   * updated for every message. Applies when the store is created.
    */
   batchUpdates?: boolean;
 };
 
-const subscribeUpdates = async (
-  conn: Connection,
-  store: Store<HassEntityStates>,
-  batchUpdates: boolean,
-) => {
-  let replace = true;
-  let pending: HassEntityStates | undefined;
-  const markReplace = () => {
-    replace = true;
+export interface EntityStatesStore {
+  /** Single persistent Map mutated in place. Values are immutable HassEntityState objects. */
+  readonly states: ReadonlyMap<string, HassEntityState>;
+  /** True after the initial snapshot has arrived. */
+  readonly ready: boolean;
+  subscribe(listener: EntityStatesListener): UnsubscribeFunc;
+}
+
+const UNSUB_GRACE_PERIOD = 5000;
+
+const EMPTY_MAP: ReadonlyMap<string, HassEntityState | undefined> = new Map();
+
+const toState = (entityId: string, newState: EntityState): HassEntityState => {
+  const last_changed = new Date(newState.lc * 1000).toISOString();
+  return {
+    entity_id: entityId,
+    state: newState.s,
+    attributes: newState.a,
+    context:
+      typeof newState.c === "string"
+        ? { id: newState.c, parent_id: null, user_id: null }
+        : newState.c,
+    last_changed: last_changed,
+    last_updated:
+      newState.lu && newState.lu !== newState.lc
+        ? new Date(newState.lu * 1000).toISOString()
+        : last_changed,
   };
+};
+
+const applyDiff = (
+  current: HassEntityState,
+  diff: EntityDiff,
+): HassEntityState => {
+  const entityState = { ...current };
+  const { "+": toAdd, "-": toRemove } = diff;
+
+  if (toAdd) {
+    if (toAdd.s !== undefined) {
+      entityState.state = toAdd.s;
+    }
+    if (toAdd.c) {
+      if (typeof toAdd.c === "string") {
+        entityState.context = { ...entityState.context, id: toAdd.c };
+      } else {
+        entityState.context = { ...entityState.context, ...toAdd.c };
+      }
+    }
+    if (toAdd.lc) {
+      entityState.last_updated = entityState.last_changed = new Date(
+        toAdd.lc * 1000,
+      ).toISOString();
+    } else if (toAdd.lu) {
+      entityState.last_updated = new Date(toAdd.lu * 1000).toISOString();
+    }
+  }
+  const addedAttrs = toAdd?.a;
+  const removedAttrs = toRemove?.a;
+  if (addedAttrs || removedAttrs) {
+    entityState.attributes = updateAttributes(
+      entityState.attributes,
+      addedAttrs,
+      removedAttrs,
+    );
+  }
+  return entityState;
+};
+
+interface ListenerEntry {
+  listener: EntityStatesListener;
+  initialized: boolean;
+  initialTimer?: ReturnType<typeof setTimeout>;
+}
+
+const stores = new WeakMap<
+  Connection,
+  { store: EntityStatesStore; batchUpdates: boolean }
+>();
+
+const createEntityStatesStore = (
+  conn: Connection,
+  batchUpdates: boolean,
+): EntityStatesStore => {
+  const states = new Map<string, HassEntityState>();
+  const listeners = new Set<ListenerEntry>();
+  let ready = false;
+  let generation = 0;
+  let replaceNext = true;
+  let batchReplace = false;
+  let batchChanged = new Map<string, HassEntityState | undefined>();
+  let flushScheduled = false;
+  let unsubProm: Promise<() => Promise<void>> | undefined;
+  let unsubTimer: ReturnType<typeof setTimeout> | undefined;
+
   const flush = () => {
-    const state = pending!;
-    pending = undefined;
-    // The collection was torn down meanwhile: don't bring the old states back.
-    if (store.state === state) {
-      store.setState(state, true);
+    flushScheduled = false;
+    if (!batchReplace && !batchChanged.size) return;
+    const change: EntityStatesChange = batchReplace
+      ? { replace: true, changed: EMPTY_MAP }
+      : { replace: false, changed: batchChanged };
+    if (!batchReplace) batchChanged = new Map();
+    batchReplace = false;
+    for (const entry of listeners) {
+      if (!entry.initialized) {
+        if (!change.replace) continue;
+        clearTimeout(entry.initialTimer);
+        entry.initialTimer = undefined;
+        entry.initialized = true;
+      }
+      entry.listener(states, change);
     }
   };
 
-  conn.addEventListener("ready", markReplace);
+  const publish = () => {
+    if (!batchReplace && !batchChanged.size) return;
+    if (!batchUpdates) {
+      flush();
+      return;
+    }
+    if (flushScheduled) return;
+    flushScheduled = true;
+    Promise.resolve().then(flush);
+  };
 
-  try {
-    const unsub = await conn.subscribeMessage<StatesUpdates>(
-      (ev) => {
-        // The collection was torn down, but the subscription is still being
-        // removed: don't bring the states back.
-        if (!replace && store.state === undefined) return;
-        const state = applyUpdates(
-          replace ? undefined : store.state,
-          ev,
-          replace ? {} : pending,
-        );
-        replace = false;
-        if (!state) return;
-        if (!batchUpdates) {
-          store.setState(state, true);
-          return;
+  const beginReplace = () => {
+    replaceNext = false;
+    states.clear();
+    ready = true;
+    batchReplace = true;
+    if (batchChanged.size) batchChanged = new Map();
+  };
+
+  const set = (entityId: string, next: HassEntityState) => {
+    if (!batchReplace && !batchChanged.has(entityId)) {
+      batchChanged.set(entityId, states.get(entityId));
+    }
+    states.set(entityId, next);
+  };
+
+  const remove = (entityId: string) => {
+    if (!states.has(entityId)) return;
+    if (!batchReplace && !batchChanged.has(entityId)) {
+      batchChanged.set(entityId, states.get(entityId));
+    }
+    states.delete(entityId);
+  };
+
+  const applyUpdates = (updates: StatesUpdates) => {
+    if (replaceNext) beginReplace();
+    if (updates.a) {
+      for (const entityId in updates.a) {
+        if (!hasOwn.call(updates.a, entityId)) continue;
+        set(entityId, toState(entityId, updates.a[entityId]));
+      }
+    }
+    if (updates.r) {
+      for (const entityId of updates.r) {
+        remove(entityId);
+      }
+    }
+    if (updates.c) {
+      for (const entityId in updates.c) {
+        if (!hasOwn.call(updates.c, entityId)) continue;
+        const current = states.get(entityId);
+        if (!current) {
+          console.warn("Received state update for unknown entity", entityId);
+          continue;
         }
-        if (state !== pending) {
-          const scheduleFlush = !pending;
-          pending = state;
-          store.setState(pending, true, false);
-          if (scheduleFlush) {
-            Promise.resolve().then(flush);
-          }
-        }
+        set(entityId, applyDiff(current, updates.c[entityId]));
+      }
+    }
+    publish();
+  };
+
+  const markReplace = () => {
+    replaceNext = true;
+  };
+
+  const setup = () => {
+    const gen = ++generation;
+    replaceNext = true;
+    conn.addEventListener("ready", markReplace);
+    conn.addEventListener("disconnected", handleDisconnect);
+    unsubProm = conn.subscribeMessage<StatesUpdates>(
+      (updates) => {
+        if (gen === generation) applyUpdates(updates);
       },
-      {
-        type: "subscribe_entities",
-      },
+      { type: "subscribe_entities" },
     );
+    unsubProm.catch((err: unknown) => {
+      if (!isConnectionLost(err)) throw err;
+    });
+  };
 
-    return () => {
-      conn.removeEventListener("ready", markReplace);
-      void unsub();
-    };
-  } catch (err) {
+  const teardown = () => {
+    unsubTimer = undefined;
+    generation++;
+    unsubProm?.then((unsub) => unsub()).catch(() => undefined);
+    unsubProm = undefined;
     conn.removeEventListener("ready", markReplace);
-    throw err;
-  }
+    conn.removeEventListener("disconnected", handleDisconnect);
+    states.clear();
+    ready = false;
+    batchReplace = false;
+    if (batchChanged.size) batchChanged = new Map();
+  };
+
+  const handleDisconnect = () => {
+    if (unsubTimer !== undefined) {
+      clearTimeout(unsubTimer);
+      teardown();
+    }
+  };
+
+  return {
+    states,
+    get ready() {
+      return ready;
+    },
+    subscribe(listener) {
+      const entry: ListenerEntry = {
+        listener,
+        initialized: !ready || batchReplace,
+      };
+      listeners.add(entry);
+      if (listeners.size === 1) {
+        if (unsubTimer !== undefined) {
+          clearTimeout(unsubTimer);
+          unsubTimer = undefined;
+        } else {
+          setup();
+        }
+      }
+
+      if (!entry.initialized) {
+        entry.initialTimer = setTimeout(() => {
+          entry.initialTimer = undefined;
+          if (ready && listeners.has(entry)) {
+            entry.initialized = true;
+            listener(states, { replace: true, changed: EMPTY_MAP });
+          }
+        }, 0);
+      }
+
+      return () => {
+        if (!listeners.delete(entry)) return;
+        clearTimeout(entry.initialTimer);
+        if (!listeners.size) {
+          unsubTimer = setTimeout(teardown, UNSUB_GRACE_PERIOD);
+        }
+      };
+    },
+  };
 };
 
-function legacyProcessEvent(
-  store: Store<HassEntityStates>,
-  event: StateChangedEvent,
-) {
-  const state = store.state;
-  if (state === undefined) return;
-
-  const { entity_id, new_state } = event.data;
-  if (new_state) {
-    store.setState({ [new_state.entity_id]: new_state });
-  } else {
-    const newStates = { ...state };
-    delete newStates[entity_id];
-    store.setState(newStates, true);
+export const getEntityStatesStore = (
+  conn: Connection,
+  options?: EntityStatesStoreOptions,
+): EntityStatesStore => {
+  let entry = stores.get(conn);
+  if (!entry) {
+    const batchUpdates = options?.batchUpdates ?? false;
+    entry = {
+      store: createEntityStatesStore(conn, batchUpdates),
+      batchUpdates,
+    };
+    stores.set(conn, entry);
+  } else if (
+    options?.batchUpdates !== undefined &&
+    entry.batchUpdates !== options.batchUpdates
+  ) {
+    console.warn(
+      `Entity states store already exists with batchUpdates: ${entry.batchUpdates}, ignoring batchUpdates: ${options.batchUpdates}`,
+    );
   }
+  return entry.store;
+};
+
+// Above V8's fast-properties limit (1,020 keys), plain objects drop into
+// dictionary mode where rebuilding from the Map beats spreading the old record.
+const FAST_PROPS_LIMIT = 1020;
+
+const mapToRecord = (
+  states: ReadonlyMap<string, HassEntityState>,
+): HassEntityStates => {
+  const record: HassEntityStates = {};
+  for (const [id, state] of states) {
+    record[id] = state;
+  }
+  return record;
+};
+
+const toRecord = (
+  states: ReadonlyMap<string, HassEntityState>,
+  current: HassEntityStates | undefined,
+  change: EntityStatesChange,
+): HassEntityStates => {
+  if (change.replace || !current || states.size > FAST_PROPS_LIMIT) {
+    return mapToRecord(states);
+  }
+  for (const id of change.changed.keys()) {
+    if (!states.has(id)) {
+      return mapToRecord(states);
+    }
+  }
+  const next = { ...current };
+  for (const id of change.changed.keys()) {
+    next[id] = states.get(id)!;
+  }
+  return next;
+};
+
+interface LegacyListenerEntry {
+  listener: (state: HassEntityStates) => void;
+  initialTimer?: ReturnType<typeof setTimeout>;
 }
 
-async function legacyFetchEntityStates(
-  conn: Connection,
-): Promise<HassEntityStates> {
-  const states = await getStates(conn);
-  const entityStates: HassEntityStates = {};
-  for (let i = 0; i < states.length; i++) {
-    const state = states[i];
-    entityStates[state.entity_id] = state;
-  }
-  return entityStates;
-}
+const legacyColls = new WeakMap<Connection, Collection<HassEntityStates>>();
 
-const legacySubscribeUpdates = (
-  conn: Connection,
-  store: Store<HassEntityStates>,
-) =>
-  conn.subscribeEvents<StateChangedEvent>(
-    (ev) => legacyProcessEvent(store, ev as StateChangedEvent),
-    "state_changed",
-  );
+const createLegacyEntityStatesColl = (
+  store: EntityStatesStore,
+): Collection<HassEntityStates> => {
+  const listeners = new Set<LegacyListenerEntry>();
+  let current: HassEntityStates | undefined;
+  let unsubStore: UnsubscribeFunc | undefined;
 
-const createdWithBatchUpdates = new WeakMap<object, boolean>();
+  return {
+    get state() {
+      return current as HassEntityStates;
+    },
+    refresh() {
+      throw new Error("Collection does not support refresh");
+    },
+    subscribe(listener) {
+      const entry: LegacyListenerEntry = { listener };
+      listeners.add(entry);
+      if (listeners.size === 1) {
+        unsubStore = store.subscribe((states, change) => {
+          current = toRecord(states, current, change);
+          for (const item of listeners) {
+            clearTimeout(item.initialTimer);
+            item.initialTimer = undefined;
+            item.listener(current);
+          }
+        });
+      } else if (current !== undefined) {
+        entry.initialTimer = setTimeout(() => {
+          entry.initialTimer = undefined;
+          if (current !== undefined && listeners.has(entry)) {
+            listener(current);
+          }
+        }, 0);
+      }
+      return () => {
+        if (!listeners.delete(entry)) return;
+        clearTimeout(entry.initialTimer);
+        if (!listeners.size) {
+          unsubStore?.();
+          unsubStore = undefined;
+          current = undefined;
+        }
+      };
+    },
+  };
+};
 
+/** @deprecated Use EntityStatesStoreOptions */
+export type EntityStatesCollectionOptions = EntityStatesStoreOptions;
+
+/** @deprecated Use getEntityStatesStore */
 export const entityStatesColl = (
   conn: Connection,
   options?: EntityStatesCollectionOptions,
-) => {
-  if (!atLeastHaVersion(conn.haVersion, 2022, 4, 0)) {
-    return getCollection(
-      conn,
-      "_ent",
-      legacyFetchEntityStates,
-      legacySubscribeUpdates,
-    );
-  }
-  const batchUpdates = options?.batchUpdates ?? false;
-  const exists = "_ent" in conn;
-  const coll = getCollection<HassEntityStates>(
-    conn,
-    "_ent",
-    undefined,
-    (conn, store) => subscribeUpdates(conn, store, batchUpdates),
-  );
-  if (!exists) {
-    createdWithBatchUpdates.set(coll, batchUpdates);
-  } else if (
-    options?.batchUpdates !== undefined &&
-    createdWithBatchUpdates.has(coll) &&
-    createdWithBatchUpdates.get(coll) !== batchUpdates
-  ) {
-    console.warn(
-      `Entity states collection already exists with batchUpdates: ${createdWithBatchUpdates.get(coll)}, ignoring batchUpdates: ${batchUpdates}`,
-    );
+): Collection<HassEntityStates> => {
+  const store = getEntityStatesStore(conn, options);
+  let coll = legacyColls.get(conn);
+  if (!coll) {
+    coll = createLegacyEntityStatesColl(store);
+    legacyColls.set(conn, coll);
   }
   return coll;
 };
 
+/** @deprecated Use getEntityStatesStore */
 export const subscribeEntityStates = (
   conn: Connection,
   onChange: (state: HassEntityStates) => void,
   options?: EntityStatesCollectionOptions,
 ): UnsubscribeFunc => entityStatesColl(conn, options).subscribe(onChange);
 
-/** @deprecated Use entityStatesColl */
+/** @deprecated Use getEntityStatesStore */
 export const entitiesColl = entityStatesColl;
-/** @deprecated Use subscribeEntityStates */
+/** @deprecated Use getEntityStatesStore */
 export const subscribeEntities = subscribeEntityStates;
