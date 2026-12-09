@@ -390,7 +390,7 @@ export const getEntityStatesStore = (
 };
 
 // Above V8's fast-properties limit (1,020 keys), plain objects drop into
-// dictionary mode where Object.fromEntries(Map) beats spreading the old record.
+// dictionary mode where rebuilding from the Map beats spreading the old record.
 const FAST_PROPS_LIMIT = 1020;
 
 const mapToRecord = (
