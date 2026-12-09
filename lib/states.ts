@@ -110,8 +110,6 @@ export interface EntityStatesStore {
   subscribe(listener: EntityStatesListener): UnsubscribeFunc;
 }
 
-const UNSUB_GRACE_PERIOD = 5000;
-
 const EMPTY_MAP: ReadonlyMap<string, HassEntityState | undefined> = new Map();
 
 const toState = (entityId: string, newState: EntityState): HassEntityState => {
@@ -188,7 +186,6 @@ const createEntityStatesStore = (conn: Connection): EntityStatesStore => {
   let batchChanged = new Map<string, HassEntityState | undefined>();
   let flushScheduled = false;
   let unsubProm: Promise<UnsubscribeFunc> | undefined;
-  let unsubTimer: ReturnType<typeof setTimeout> | undefined;
 
   const flush = () => {
     flushScheduled = false;
@@ -331,11 +328,9 @@ const createEntityStatesStore = (conn: Connection): EntityStatesStore => {
     unsubProm.catch((err: unknown) => {
       if (!isConnectionLost(err)) throw err;
     });
-    conn.addEventListener("disconnected", handleDisconnect);
   };
 
   const teardown = () => {
-    unsubTimer = undefined;
     generation++;
     unsubProm?.then(
       (unsub) => unsub(),
@@ -343,18 +338,10 @@ const createEntityStatesStore = (conn: Connection): EntityStatesStore => {
     );
     unsubProm = undefined;
     conn.removeEventListener("ready", markReplace);
-    conn.removeEventListener("disconnected", handleDisconnect);
     states.clear();
     ready = false;
     batchReplace = false;
     if (batchChanged.size) batchChanged = new Map();
-  };
-
-  const handleDisconnect = () => {
-    if (unsubTimer !== undefined) {
-      clearTimeout(unsubTimer);
-      teardown();
-    }
   };
 
   return {
@@ -369,12 +356,7 @@ const createEntityStatesStore = (conn: Connection): EntityStatesStore => {
       };
       listeners.add(entry);
       if (listeners.size === 1) {
-        if (unsubTimer !== undefined) {
-          clearTimeout(unsubTimer);
-          unsubTimer = undefined;
-        } else {
-          setup();
-        }
+        setup();
       }
 
       if (!entry.initialized) {
@@ -391,7 +373,7 @@ const createEntityStatesStore = (conn: Connection): EntityStatesStore => {
         if (!listeners.delete(entry)) return;
         clearTimeout(entry.initialTimer);
         if (!listeners.size) {
-          unsubTimer = setTimeout(teardown, UNSUB_GRACE_PERIOD);
+          teardown();
         }
       };
     },

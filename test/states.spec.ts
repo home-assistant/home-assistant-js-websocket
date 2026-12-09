@@ -258,7 +258,7 @@ describe("getEntityStatesStore", () => {
     );
   });
 
-  it("tears down after the last unsubscribe and ignores late messages", async () => {
+  it("tears down immediately after the last unsubscribe and ignores late messages", async () => {
     const { store, calls, unsub } = record(conn);
     conn.mockEvent("subscribe_entities", {
       a: { "light.kitchen": modernEntity("on", 1) },
@@ -269,7 +269,6 @@ describe("getEntityStatesStore", () => {
       c: { "light.kitchen": { "+": { s: "off" } } },
     });
     unsub();
-    conn.fireEvent("disconnected");
     assert.strictEqual(store.ready, false);
     assert.strictEqual(store.states.size, 0);
 
@@ -279,20 +278,17 @@ describe("getEntityStatesStore", () => {
     await 0;
     assert.strictEqual(store.states.size, 0);
     assert.strictEqual(calls.length, 1);
-  });
 
-  it("keeps the subscription when resubscribing within the grace period", async () => {
-    const { store, unsub } = record(conn);
+    // A later subscriber gets a fresh snapshot.
+    const next = record(conn);
     conn.mockEvent("subscribe_entities", {
-      a: { "light.kitchen": modernEntity("on", 1) },
+      a: { "switch.ac": modernEntity("on", 3) },
     });
-    unsub();
-    const second = record(conn);
-    conn.fireEvent("disconnected");
+    await 0;
     assert.strictEqual(store.ready, true);
-    assert.strictEqual(store.states.size, 1);
-    second.unsub();
-    conn.fireEvent("disconnected");
+    assert.deepStrictEqual(next.calls, [
+      { replace: true, changed: new Map(), ids: ["switch.ac"] },
+    ]);
   });
 
   it("notifies late subscribers async and not after an early unsubscribe", async () => {
