@@ -2,7 +2,9 @@ import * as assert from "assert";
 
 import {
   type EntityStatesStoreOptions,
+  entityStatesColl,
   getEntityStatesStore,
+  subscribeEntityStates,
 } from "../dist/states.js";
 import { MockConnection } from "./util.ts";
 
@@ -381,5 +383,99 @@ describe("getEntityStatesStore", () => {
       changed: new Map(),
       ids: ["switch.ac"],
     });
+  });
+});
+
+describe("subscribeEntityStates (deprecated wrapper)", () => {
+  let conn: MockConnection;
+
+  beforeEach(() => {
+    conn = new MockConnection();
+    conn.haVersion = "2022.4.0";
+  });
+
+  it("publishes immutable records for snapshot, add, change and remove", () => {
+    const snapshots: Record<string, any>[] = [];
+    const unsub = subscribeEntityStates(conn, (states) =>
+      snapshots.push(states),
+    );
+    const coll = entityStatesColl(conn);
+    assert.throws(() => coll.refresh());
+
+    conn.mockEvent("subscribe_entities", {
+      a: { "light.kitchen": modernEntity("on", 1) },
+    });
+    conn.mockEvent("subscribe_entities", {
+      a: { "switch.ac": modernEntity("off", 2) },
+    });
+    conn.mockEvent("subscribe_entities", {
+      c: { "light.kitchen": { "+": { s: "off", lc: 3 } } },
+    });
+    conn.mockEvent("subscribe_entities", { r: ["switch.ac"] });
+
+    assert.strictEqual(snapshots.length, 4);
+    assert.deepStrictEqual(snapshots[0], {
+      "light.kitchen": modernState("light.kitchen", "on", 1),
+    });
+    assert.deepStrictEqual(snapshots[1], {
+      "light.kitchen": modernState("light.kitchen", "on", 1),
+      "switch.ac": modernState("switch.ac", "off", 2),
+    });
+    assert.deepStrictEqual(snapshots[2], {
+      "light.kitchen": modernState("light.kitchen", "off", 3),
+      "switch.ac": modernState("switch.ac", "off", 2),
+    });
+    assert.deepStrictEqual(snapshots[3], {
+      "light.kitchen": modernState("light.kitchen", "off", 3),
+    });
+    assert.strictEqual(coll.state, snapshots[3]);
+    assert.strictEqual(new Set(snapshots).size, 4);
+
+    unsub();
+    assert.strictEqual(coll.state, undefined);
+  });
+
+  it("shares the store without breaking active store listeners on legacy unsubscribe", async () => {
+    const storeCalls: number[] = [];
+    const store = getEntityStatesStore(conn, { batchUpdates: true });
+    store.subscribe((states) => storeCalls.push(states.size));
+
+    conn.mockEvent("subscribe_entities", {
+      a: { "light.kitchen": modernEntity("on", 1) },
+    });
+    await 0;
+    assert.deepStrictEqual(storeCalls, [1]);
+
+    const legacyCalls: Record<string, any>[] = [];
+    const unsubLegacy = subscribeEntityStates(
+      conn,
+      (states) => legacyCalls.push(states),
+      { batchUpdates: true },
+    );
+    await tick();
+    assert.strictEqual(legacyCalls.length, 1);
+    assert.strictEqual(legacyCalls[0]["light.kitchen"].state, "on");
+
+    // Late second legacy subscriber gets the current record async.
+    const secondCalls: Record<string, any>[] = [];
+    const unsubSecond = subscribeEntityStates(conn, (states) =>
+      secondCalls.push(states),
+    );
+    await tick();
+    assert.strictEqual(secondCalls.length, 1);
+    assert.strictEqual(secondCalls[0], legacyCalls[0]);
+
+    // Unsubscribing all legacy listeners detaches without tearing down the store.
+    unsubLegacy();
+    unsubSecond();
+    assert.strictEqual(entityStatesColl(conn).state, undefined);
+
+    conn.mockEvent("subscribe_entities", {
+      a: { "switch.ac": modernEntity("off", 2) },
+    });
+    await 0;
+    assert.deepStrictEqual(storeCalls, [1, 2]);
+    assert.strictEqual(legacyCalls.length, 1);
+    assert.strictEqual(store.states.size, 2);
   });
 });

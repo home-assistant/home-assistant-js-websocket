@@ -1,4 +1,10 @@
-import { Context, HassEntityState, UnsubscribeFunc } from "./types.js";
+import { Collection } from "./collection.js";
+import {
+  Context,
+  HassEntityState,
+  HassEntityStates,
+  UnsubscribeFunc,
+} from "./types.js";
 import { Connection } from "./connection.js";
 import { isConnectionLost } from "./errors.js";
 
@@ -364,3 +370,120 @@ export const getEntityStatesStore = (
   }
   return entry.store;
 };
+
+// Above V8's fast-properties limit (1,020 keys), plain objects drop into
+// dictionary mode where Object.fromEntries(Map) beats spreading the old record.
+const FAST_PROPS_LIMIT = 1020;
+
+const mapToRecord = (
+  states: ReadonlyMap<string, HassEntityState>,
+): HassEntityStates => {
+  const record: HassEntityStates = {};
+  for (const [id, state] of states) {
+    record[id] = state;
+  }
+  return record;
+};
+
+const toRecord = (
+  states: ReadonlyMap<string, HassEntityState>,
+  current: HassEntityStates | undefined,
+  change: EntityStatesChange,
+): HassEntityStates => {
+  if (change.replace || !current || states.size > FAST_PROPS_LIMIT) {
+    return mapToRecord(states);
+  }
+  for (const id of change.changed.keys()) {
+    if (!states.has(id)) {
+      return mapToRecord(states);
+    }
+  }
+  const next = { ...current };
+  for (const id of change.changed.keys()) {
+    next[id] = states.get(id)!;
+  }
+  return next;
+};
+
+interface LegacyListenerEntry {
+  listener: (state: HassEntityStates) => void;
+  initialTimer?: ReturnType<typeof setTimeout>;
+}
+
+const legacyColls = new WeakMap<Connection, Collection<HassEntityStates>>();
+
+const createLegacyEntityStatesColl = (
+  store: EntityStatesStore,
+): Collection<HassEntityStates> => {
+  const listeners = new Set<LegacyListenerEntry>();
+  let current: HassEntityStates | undefined;
+  let unsubStore: UnsubscribeFunc | undefined;
+
+  return {
+    get state() {
+      return current as HassEntityStates;
+    },
+    refresh() {
+      throw new Error("Collection does not support refresh");
+    },
+    subscribe(listener) {
+      const entry: LegacyListenerEntry = { listener };
+      listeners.add(entry);
+      if (listeners.size === 1) {
+        unsubStore = store.subscribe((states, change) => {
+          current = toRecord(states, current, change);
+          for (const item of listeners) {
+            clearTimeout(item.initialTimer);
+            item.initialTimer = undefined;
+            item.listener(current);
+          }
+        });
+      } else if (current !== undefined) {
+        entry.initialTimer = setTimeout(() => {
+          entry.initialTimer = undefined;
+          if (current !== undefined && listeners.has(entry)) {
+            listener(current);
+          }
+        }, 0);
+      }
+      return () => {
+        if (!listeners.delete(entry)) return;
+        clearTimeout(entry.initialTimer);
+        if (!listeners.size) {
+          unsubStore?.();
+          unsubStore = undefined;
+          current = undefined;
+        }
+      };
+    },
+  };
+};
+
+/** @deprecated Use EntityStatesStoreOptions */
+export type EntityStatesCollectionOptions = EntityStatesStoreOptions;
+
+/** @deprecated Use getEntityStatesStore */
+export const entityStatesColl = (
+  conn: Connection,
+  options?: EntityStatesCollectionOptions,
+): Collection<HassEntityStates> => {
+  const store = getEntityStatesStore(conn, options);
+  let coll = legacyColls.get(conn);
+  if (!coll) {
+    coll = createLegacyEntityStatesColl(store);
+    legacyColls.set(conn, coll);
+  }
+  return coll;
+};
+
+/** @deprecated Use getEntityStatesStore */
+export const subscribeEntityStates = (
+  conn: Connection,
+  onChange: (state: HassEntityStates) => void,
+  options?: EntityStatesCollectionOptions,
+): UnsubscribeFunc => entityStatesColl(conn, options).subscribe(onChange);
+
+/** @deprecated Use getEntityStatesStore */
+export const entitiesColl = entityStatesColl;
+/** @deprecated Use getEntityStatesStore */
+export const subscribeEntities = subscribeEntityStates;

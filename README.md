@@ -239,6 +239,8 @@ const unsub = store.subscribe((states, { replace, changed }) => {
 console.log(store.ready, store.states.get("light.kitchen"));
 ```
 
+`subscribeEntityStates`, `entityStatesColl`, `subscribeEntities`, and `entitiesColl` remain available as deprecated wrappers on top of `getEntityStatesStore`. They only allocate plain state objects while they have active subscribers.
+
 ### Config
 
 You can subscribe to the config of Home Assistant. Config can change when either a component gets loaded.
