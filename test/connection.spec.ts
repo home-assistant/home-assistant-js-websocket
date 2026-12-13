@@ -2,11 +2,7 @@ import * as assert from "assert";
 
 import { Connection } from "../dist/connection.js";
 import { getCollection } from "../dist/collection.js";
-import {
-  ERR_CONNECTION_LOST,
-  ERR_INVALID_AUTH,
-  ERR_INVALID_JSON,
-} from "../dist/errors.js";
+import { ERR_CONNECTION_LOST, ERR_INVALID_AUTH } from "../dist/errors.js";
 
 class FakeSocket {
   OPEN = 1;
@@ -730,10 +726,13 @@ describe("Connection invalid JSON", () => {
       },
     });
     console.error = () => {};
-    // Record the delays without waiting for them.
+    // Record the delays and move the clock on without waiting for them.
     globalThis.setTimeout = ((fn: () => void, ms: number) => {
       delays.push(ms);
-      return originalSetTimeout(fn, 0);
+      return originalSetTimeout(() => {
+        now += ms;
+        fn();
+      }, 0);
     }) as typeof setTimeout;
     Date.now = () => now;
   });
@@ -760,24 +759,22 @@ describe("Connection invalid JSON", () => {
     assert.deepStrictEqual(rejections, []);
   });
 
-  it("delays each reconnect more on repeated invalid JSON, then gives up", async () => {
+  it("delays each reconnect more on repeated invalid JSON, up to a minute", async () => {
     const errors: unknown[] = [];
     conn.addEventListener("reconnect-error", (_conn, err) => errors.push(err));
 
-    for (let i = 0; i < 13; i++) {
+    for (let i = 0; i < 15; i++) {
       sendInvalidJson();
       await settle();
     }
 
-    assert.deepStrictEqual(
-      reconnectDelays(),
-      Array.from({ length: 12 }, (_, i) => i * 5000),
-    );
-    assert.strictEqual(created, 12);
-    assert.deepStrictEqual(errors, [ERR_INVALID_JSON]);
-    await assert.rejects(conn.sendMessagePromise({ type: "z" }), {
-      error: { code: ERR_CONNECTION_LOST, message: "Connection lost" },
-    });
+    assert.deepStrictEqual(reconnectDelays(), [
+      ...Array.from({ length: 13 }, (_, i) => i * 5000),
+      60000,
+      60000,
+    ]);
+    assert.strictEqual(created, 15);
+    assert.deepStrictEqual(errors, []);
   });
 
   it("resets the delay after a minute of valid JSON", async () => {
@@ -787,6 +784,18 @@ describe("Connection invalid JSON", () => {
     await settle();
     now += 60001;
     (conn.socket as unknown as FakeSocket).receive({ type: "pong", id: 99 });
+    sendInvalidJson();
+    await settle();
+
+    assert.deepStrictEqual(reconnectDelays(), [0, 5000, 0]);
+  });
+
+  it("resets the delay when invalid JSON comes a minute after the last one", async () => {
+    sendInvalidJson();
+    await settle();
+    sendInvalidJson();
+    await settle();
+    now += 60001;
     sendInvalidJson();
     await settle();
 

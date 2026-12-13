@@ -112,12 +112,12 @@ You need to either provide `auth` or `createSocket` as options to createConnecti
 createConnection({ auth });
 ```
 
-| Option         | Description                                                                                                                                                                                      |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| auth           | Auth object to use to create a connection.                                                                                                                                                       |
-| createSocket   | Override the createSocket method with your own. `(options) => Promise<WebSocket>`. Needs to return a connection that is already authenticated.                                                   |
-| setupRetry     | Number of times to retry initial connection when it fails. Set to -1 for infinite retries. Default is 0 (no retries)                                                                             |
-| connectTimeout | Milliseconds to wait for a socket to open before closing it, after which the retry policy above applies. Only used by the built-in createSocket. Set to 0 to wait indefinitely. Default is 10000 |
+| Option         | Description                                                                                                                                                                                                                                                                          |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| auth           | Auth object to use to create a connection.                                                                                                                                                                                                                                           |
+| createSocket   | Override the createSocket method with your own. `(options) => Promise<HaWebSocket>`. Needs to return a socket that is already authenticated, with `haVersion` set to the `ha_version` of the `auth_ok` message. The library uses it to check which commands Home Assistant supports. |
+| setupRetry     | Number of times to retry initial connection when it fails. Set to -1 for infinite retries. Default is 0 (no retries)                                                                                                                                                                 |
+| connectTimeout | Milliseconds to wait for a socket to open before closing it, after which the retry policy above applies. Only used by the built-in createSocket. Set to 0 to wait indefinitely. Default is 10000                                                                                     |
 
 Currently the following error codes can be raised by createConnection:
 
@@ -189,11 +189,11 @@ You can also close the connection, without any reconnect, with `connection.close
 
 The `Connection` object implements three events related to the reconnecting logic.
 
-| Event           | Data       | Description                                                                                                                                               |
-| --------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| ready           | -          | Fired when authentication is successful and the connection is ready to take commands.                                                                     |
-| disconnected    | -          | Fired when the connection is lost.                                                                                                                        |
-| reconnect-error | Error code | Fired when we encounter a fatal error when trying to reconnect: `ERR_INVALID_AUTH`, or `ERR_INVALID_JSON` when Home Assistant keeps sending invalid JSON. |
+| Event           | Data       | Description                                                                                              |
+| --------------- | ---------- | -------------------------------------------------------------------------------------------------------- |
+| ready           | -          | Fired when authentication is successful and the connection is ready to take commands.                    |
+| disconnected    | -          | Fired when the connection is lost.                                                                       |
+| reconnect-error | Error code | Fired when we encounter a fatal error when trying to reconnect. Currently limited to `ERR_INVALID_AUTH`. |
 
 You can attach and remove listeners as follows:
 
@@ -415,7 +415,6 @@ Makes a request to the server to revoke the refresh and all related access token
 | ERR_CONNECTION_LOST       | 3            |
 | ERR_HASS_HOST_REQUIRED    | 4            |
 | ERR_INVALID_HTTPS_TO_HTTP | 5            |
-| ERR_INVALID_JSON          | 7            |
 
 Promises from the connection reject with an error result for a lost connection: `{ type: "result", success: false, error: { code: ERR_CONNECTION_LOST, message: "Connection lost" } }`. `conn.sendMessage` throws the bare `ERR_CONNECTION_LOST` code. `isConnectionLost(err)` recognises both.
 
