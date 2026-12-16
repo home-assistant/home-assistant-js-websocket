@@ -33,6 +33,21 @@ const modernState = (entity_id: string, state: string, lc: number) => ({
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+const unhandledDuring = async (run: () => Promise<void> | void) => {
+  const mochaHandlers = process.listeners("unhandledRejection");
+  process.removeAllListeners("unhandledRejection");
+  const rejections: unknown[] = [];
+  process.on("unhandledRejection", (reason) => rejections.push(reason));
+  try {
+    await run();
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    process.removeAllListeners("unhandledRejection");
+    mochaHandlers.forEach((h) => process.on("unhandledRejection", h));
+  }
+  return rejections;
+};
+
 const record = (conn: MockConnection, options?: EntityStatesStoreOptions) => {
   const calls: {
     replace: boolean;
@@ -49,6 +64,56 @@ const record = (conn: MockConnection, options?: EntityStatesStoreOptions) => {
   );
   return { store, calls, unsub };
 };
+
+describe("getEntityStatesStore legacy (< 2022.4)", () => {
+  let conn: MockConnection;
+  const MOCK_LIGHT = { entity_id: "light.kitchen", state: "on" };
+  const MOCK_SWITCH = { entity_id: "switch.ac", state: "off" };
+
+  beforeEach(() => {
+    conn = new MockConnection();
+    conn.haVersion = "2022.3.0";
+    conn.mockResponse("get_states", [MOCK_LIGHT, MOCK_SWITCH]);
+  });
+
+  afterEach(() => {
+    conn.fireEvent("disconnected");
+  });
+
+  it("loads states and applies state_changed events", async () => {
+    const { store, calls } = record(conn);
+    await tick();
+    assert.strictEqual(store.ready, true);
+    assert.deepStrictEqual(calls, [
+      {
+        replace: true,
+        changed: new Map(),
+        ids: ["light.kitchen", "switch.ac"],
+      },
+    ]);
+
+    const newLight = { entity_id: "light.kitchen", state: "off" };
+    conn.mockEvent("state_changed", {
+      data: { entity_id: "light.kitchen", new_state: newLight },
+    });
+    conn.mockEvent("state_changed", {
+      data: { entity_id: "switch.ac", new_state: null },
+    });
+    assert.strictEqual(store.states.get("light.kitchen"), newLight);
+    assert.deepStrictEqual(calls.slice(1), [
+      {
+        replace: false,
+        changed: new Map<string, any>([["light.kitchen", MOCK_LIGHT]]),
+        ids: ["light.kitchen", "switch.ac"],
+      },
+      {
+        replace: false,
+        changed: new Map<string, any>([["switch.ac", MOCK_SWITCH]]),
+        ids: ["light.kitchen"],
+      },
+    ]);
+  });
+});
 
 describe("getEntityStatesStore", () => {
   let conn: MockConnection;
@@ -402,6 +467,83 @@ describe("getEntityStatesStore", () => {
       ids: ["switch.ac"],
     });
   });
+
+  it("drops an entity added and removed in the same batch from changed", async () => {
+    const { store, calls } = record(conn, { batchUpdates: true });
+    conn.mockEvent("subscribe_entities", {
+      a: { "light.kitchen": modernEntity("on", 1) },
+    });
+    await 0;
+
+    conn.mockEvent("subscribe_entities", {
+      a: { "sensor.temp": modernEntity("20", 2) },
+    });
+    conn.mockEvent("subscribe_entities", { r: ["sensor.temp"] });
+    await 0;
+
+    assert.strictEqual(store.states.has("sensor.temp"), false);
+    assert.strictEqual(calls.length, 1);
+
+    // Same batch with another change must omit the transient entity.
+    conn.mockEvent("subscribe_entities", {
+      a: { "sensor.temp": modernEntity("21", 3) },
+      c: { "light.kitchen": { "+": { s: "off", lc: 3 } } },
+    });
+    conn.mockEvent("subscribe_entities", { r: ["sensor.temp"] });
+    await 0;
+
+    assert.strictEqual(calls.length, 2);
+    assert.deepStrictEqual([...calls[1].changed.keys()], ["light.kitchen"]);
+  });
+
+  it("publishes partial updates and clears batchReplace even when a message throws", async () => {
+    const { store, calls } = record(conn);
+    assert.throws(() => {
+      conn.mockEvent("subscribe_entities", {
+        a: { "light.kitchen": modernEntity("on", 1) },
+        c: { "light.kitchen": { "-": { a: 123 as any } } },
+      });
+    }, TypeError);
+
+    assert.strictEqual(store.ready, true);
+    assert.strictEqual(calls.length, 1);
+    assert.strictEqual(calls[0].replace, true);
+
+    // A late subscriber still receives its initial replace after the partial snapshot.
+    const late = record(conn);
+    await tick();
+    assert.strictEqual(late.calls.length, 1);
+    assert.strictEqual(late.calls[0].replace, true);
+
+    // Partial incremental update before a throw is still published.
+    assert.throws(() => {
+      conn.mockEvent("subscribe_entities", {
+        a: { "switch.ac": modernEntity("off", 2) },
+        c: { "light.kitchen": { "-": { a: 123 as any } } },
+      });
+    }, TypeError);
+    assert.strictEqual(calls.length, 2);
+    assert.deepStrictEqual([...calls[1].changed.keys()], ["switch.ac"]);
+  });
+
+  it("isolates throwing store listeners so later listeners still run", async () => {
+    const error = new Error("boom");
+    const store = getEntityStatesStore(conn);
+    store.subscribe(() => {
+      throw error;
+    });
+    const received: number[] = [];
+    store.subscribe((states) => received.push(states.size));
+
+    const rejections = await unhandledDuring(() => {
+      conn.mockEvent("subscribe_entities", {
+        a: { "light.kitchen": modernEntity("on", 1) },
+      });
+    });
+
+    assert.deepStrictEqual(received, [1]);
+    assert.deepStrictEqual(rejections, [error]);
+  });
 });
 
 describe("subscribeEntityStates (deprecated wrapper)", () => {
@@ -454,6 +596,9 @@ describe("subscribeEntityStates (deprecated wrapper)", () => {
     assert.strictEqual(new Set(snapshots).size, 4);
 
     unsub();
+    // During the 5s grace period the store is still ready, so coll.state still reads it.
+    assert.deepStrictEqual(coll.state, snapshots[3]);
+    conn.fireEvent("disconnected");
     assert.strictEqual(coll.state, undefined);
   });
 
@@ -467,6 +612,11 @@ describe("subscribeEntityStates (deprecated wrapper)", () => {
     });
     await 0;
     assert.deepStrictEqual(storeCalls, [1]);
+
+    // coll.state works even when only store listeners are active.
+    assert.deepStrictEqual(entityStatesColl(conn).state, {
+      "light.kitchen": modernState("light.kitchen", "on", 1),
+    });
 
     const legacyCalls: Record<string, any>[] = [];
     const unsubLegacy = subscribeEntityStates(
@@ -490,7 +640,6 @@ describe("subscribeEntityStates (deprecated wrapper)", () => {
     // Unsubscribing all legacy listeners detaches without tearing down the store.
     unsubLegacy();
     unsubSecond();
-    assert.strictEqual(entityStatesColl(conn).state, undefined);
 
     conn.mockEvent("subscribe_entities", {
       a: { "switch.ac": modernEntity("off", 2) },
@@ -499,5 +648,56 @@ describe("subscribeEntityStates (deprecated wrapper)", () => {
     assert.deepStrictEqual(storeCalls, [1, 2]);
     assert.strictEqual(legacyCalls.length, 1);
     assert.strictEqual(store.states.size, 2);
+    assert.strictEqual(entityStatesColl(conn).state["switch.ac"].state, "off");
+  });
+
+  it("handles unsubscribe + resubscribe and throwing listeners in legacy wrapper", async () => {
+    const error = new Error("legacy boom");
+    const resubCalls: unknown[] = [];
+    const siblingCalls: unknown[] = [];
+    let unsubFirst: (() => void) | undefined;
+
+    unsubFirst = subscribeEntityStates(conn, () => {
+      unsubFirst!();
+      subscribeEntityStates(conn, (states) => resubCalls.push(states));
+      throw error;
+    });
+    subscribeEntityStates(conn, (states) => siblingCalls.push(states));
+
+    let resubSyncCount = -1;
+    const rejections = await unhandledDuring(() => {
+      conn.mockEvent("subscribe_entities", {
+        a: { "light.kitchen": modernEntity("on", 1) },
+      });
+      resubSyncCount = resubCalls.length;
+    });
+
+    assert.strictEqual(resubSyncCount, 0);
+    assert.strictEqual(siblingCalls.length, 1);
+    assert.strictEqual((siblingCalls[0] as any)["light.kitchen"].state, "on");
+    assert.deepStrictEqual(rejections, [error]);
+
+    await tick();
+    assert.strictEqual(resubCalls.length, 1);
+    assert.strictEqual((resubCalls[0] as any)["light.kitchen"].state, "on");
+
+    // Single legacy listener unsubscribing (resetting current) and resubscribing
+    // must not deliver undefined to the new listener.
+    const conn2 = new MockConnection();
+    conn2.haVersion = "2022.4.0";
+    const soloResubCalls: unknown[] = [];
+    let unsubSolo: (() => void) | undefined;
+    unsubSolo = subscribeEntityStates(conn2, () => {
+      unsubSolo!();
+      subscribeEntityStates(conn2, (states) => soloResubCalls.push(states));
+    });
+    conn2.mockEvent("subscribe_entities", {
+      a: { "light.kitchen": modernEntity("on", 1) },
+    });
+    assert.strictEqual(soloResubCalls.length, 0);
+    await tick();
+    assert.strictEqual(soloResubCalls.length, 1);
+    assert.strictEqual((soloResubCalls[0] as any)["light.kitchen"].state, "on");
+    conn2.fireEvent("disconnected");
   });
 });

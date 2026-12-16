@@ -3,10 +3,13 @@ import {
   Context,
   HassEntityState,
   HassEntityStates,
+  StateChangedEvent,
   UnsubscribeFunc,
 } from "./types.js";
 import { Connection } from "./connection.js";
 import { isConnectionLost } from "./errors.js";
+import { getStates } from "./commands.js";
+import { atLeastHaVersion } from "./util.js";
 
 interface EntityState {
   /** state */
@@ -202,7 +205,7 @@ const createEntityStatesStore = (
   let batchReplace = false;
   let batchChanged = new Map<string, HassEntityState | undefined>();
   let flushScheduled = false;
-  let unsubProm: Promise<() => Promise<void>> | undefined;
+  let unsubProm: Promise<() => Promise<void> | void> | undefined;
   let unsubTimer: ReturnType<typeof setTimeout> | undefined;
 
   const flush = () => {
@@ -213,14 +216,19 @@ const createEntityStatesStore = (
       : { replace: false, changed: batchChanged };
     if (!batchReplace) batchChanged = new Map();
     batchReplace = false;
-    for (const entry of listeners) {
+    for (const entry of [...listeners]) {
+      if (!listeners.has(entry)) continue;
       if (!entry.initialized) {
         if (!change.replace) continue;
         clearTimeout(entry.initialTimer);
         entry.initialTimer = undefined;
         entry.initialized = true;
       }
-      entry.listener(states, change);
+      try {
+        entry.listener(states, change);
+      } catch (err) {
+        Promise.reject(err);
+      }
     }
   };
 
@@ -252,54 +260,102 @@ const createEntityStatesStore = (
 
   const remove = (entityId: string) => {
     if (!states.has(entityId)) return;
-    if (!batchReplace && !batchChanged.has(entityId)) {
-      batchChanged.set(entityId, states.get(entityId));
+    if (!batchReplace) {
+      if (!batchChanged.has(entityId)) {
+        batchChanged.set(entityId, states.get(entityId));
+      } else if (batchChanged.get(entityId) === undefined) {
+        batchChanged.delete(entityId);
+      }
     }
     states.delete(entityId);
   };
 
   const applyUpdates = (updates: StatesUpdates) => {
-    if (replaceNext) beginReplace();
-    if (updates.a) {
-      for (const entityId in updates.a) {
-        if (!hasOwn.call(updates.a, entityId)) continue;
-        set(entityId, toState(entityId, updates.a[entityId]));
-      }
-    }
-    if (updates.r) {
-      for (const entityId of updates.r) {
-        remove(entityId);
-      }
-    }
-    if (updates.c) {
-      for (const entityId in updates.c) {
-        if (!hasOwn.call(updates.c, entityId)) continue;
-        const current = states.get(entityId);
-        if (!current) {
-          console.warn("Received state update for unknown entity", entityId);
-          continue;
+    try {
+      if (replaceNext) beginReplace();
+      if (updates.a) {
+        for (const entityId in updates.a) {
+          if (!hasOwn.call(updates.a, entityId)) continue;
+          set(entityId, toState(entityId, updates.a[entityId]));
         }
-        set(entityId, applyDiff(current, updates.c[entityId]));
       }
+      if (updates.r) {
+        for (const entityId of updates.r) {
+          remove(entityId);
+        }
+      }
+      if (updates.c) {
+        for (const entityId in updates.c) {
+          if (!hasOwn.call(updates.c, entityId)) continue;
+          const current = states.get(entityId);
+          if (!current) {
+            console.warn("Received state update for unknown entity", entityId);
+            continue;
+          }
+          set(entityId, applyDiff(current, updates.c[entityId]));
+        }
+      }
+    } finally {
+      publish();
     }
-    publish();
   };
 
   const markReplace = () => {
     replaceNext = true;
   };
 
+  const legacySubscribeUpdates = async (gen: number) => {
+    const fetchStates = () =>
+      getStates(conn).then(
+        (result) => {
+          if (gen !== generation) return;
+          beginReplace();
+          for (const state of result) {
+            states.set(state.entity_id, state);
+          }
+          publish();
+        },
+        (err: unknown) => {
+          if (conn.connected) throw err;
+        },
+      );
+    const unsub = await conn.subscribeEvents<StateChangedEvent>((ev) => {
+      if (gen !== generation || !ready) return;
+      const { entity_id, new_state } = ev.data;
+      if (new_state) {
+        set(new_state.entity_id, new_state);
+      } else {
+        remove(entity_id);
+      }
+      publish();
+    }, "state_changed");
+    if (gen !== generation) {
+      void unsub();
+      return () => undefined;
+    }
+    conn.addEventListener("ready", fetchStates);
+    fetchStates();
+    return () => {
+      conn.removeEventListener("ready", fetchStates);
+      return unsub();
+    };
+  };
+
   const setup = () => {
     const gen = ++generation;
     replaceNext = true;
-    conn.addEventListener("ready", markReplace);
     conn.addEventListener("disconnected", handleDisconnect);
-    unsubProm = conn.subscribeMessage<StatesUpdates>(
-      (updates) => {
-        if (gen === generation) applyUpdates(updates);
-      },
-      { type: "subscribe_entities" },
-    );
+    if (atLeastHaVersion(conn.haVersion, 2022, 4, 0)) {
+      conn.addEventListener("ready", markReplace);
+      unsubProm = conn.subscribeMessage<StatesUpdates>(
+        (updates) => {
+          if (gen === generation) applyUpdates(updates);
+        },
+        { type: "subscribe_entities" },
+      );
+    } else {
+      unsubProm = legacySubscribeUpdates(gen);
+    }
     unsubProm.catch((err: unknown) => {
       if (!isConnectionLost(err)) throw err;
     });
@@ -439,7 +495,10 @@ const createLegacyEntityStatesColl = (
 
   return {
     get state() {
-      return current as HassEntityStates;
+      return (current ??
+        (store.ready
+          ? mapToRecord(store.states)
+          : undefined)) as HassEntityStates;
     },
     refresh() {
       throw new Error("Collection does not support refresh");
@@ -449,11 +508,16 @@ const createLegacyEntityStatesColl = (
       listeners.add(entry);
       if (listeners.size === 1) {
         unsubStore = store.subscribe((states, change) => {
-          current = toRecord(states, current, change);
-          for (const item of listeners) {
+          const record = (current = toRecord(states, current, change));
+          for (const item of [...listeners]) {
+            if (!listeners.has(item)) continue;
             clearTimeout(item.initialTimer);
             item.initialTimer = undefined;
-            item.listener(current);
+            try {
+              item.listener(record);
+            } catch (err) {
+              Promise.reject(err);
+            }
           }
         });
       } else if (current !== undefined) {
