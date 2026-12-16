@@ -239,7 +239,7 @@ const unsub = store.subscribe((states, { replace, changed }) => {
 console.log(store.ready, store.states.get("light.kitchen"));
 ```
 
-`subscribeEntityStates`, `entityStatesColl`, `subscribeEntities`, and `entitiesColl` remain available as deprecated wrappers on top of `getEntityStatesStore`. They only maintain plain state objects while they have active subscribers (reading `coll.state` builds a snapshot on demand if the store is already loaded). With `batchUpdates: true`, `coll.state` updates when the batch flushes rather than on every message.
+`subscribeEntityStates`, `entityStatesColl`, `subscribeEntities`, and `entitiesColl` remain available as deprecated wrappers on top of `getEntityStatesStore`. They only maintain plain state objects while they have active subscribers, and reading `coll.state` reflects the latest store state on demand.
 
 ### Config
 

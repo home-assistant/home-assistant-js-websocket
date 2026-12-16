@@ -195,7 +195,8 @@ interface InternalStoreEntry {
   refreshLegacy: () => Promise<void>;
 }
 
-const stores = new WeakMap<Connection, InternalStoreEntry>();
+const STORE_KEY = "_entStore";
+const LEGACY_COLL_KEY = "_ent";
 
 const createEntityStatesStore = (
   conn: Connection,
@@ -312,14 +313,17 @@ const createEntityStatesStore = (
     replaceNext = true;
   };
 
-  const refreshLegacy = () =>
-    getStates(conn).then((result) => {
+  const refreshLegacy = () => {
+    const gen = generation;
+    return getStates(conn).then((result) => {
+      if (gen !== generation) return;
       beginReplace();
       for (const state of result) {
         states.set(state.entity_id, state);
       }
       publish();
     });
+  };
 
   const legacySubscribeUpdates = async (gen: number) => {
     const fetchStates = () =>
@@ -451,11 +455,12 @@ const getInternalEntityStatesStore = (
   conn: Connection,
   options?: EntityStatesStoreOptions,
 ): InternalStoreEntry => {
-  let entry = stores.get(conn);
+  const connRecord = conn as unknown as Record<string, unknown>;
+  let entry = connRecord[STORE_KEY] as InternalStoreEntry | undefined;
   if (!entry) {
     const batchUpdates = options?.batchUpdates ?? false;
     entry = createEntityStatesStore(conn, batchUpdates);
-    stores.set(conn, entry);
+    connRecord[STORE_KEY] = entry;
   } else if (
     options?.batchUpdates !== undefined &&
     entry.batchUpdates !== options.batchUpdates
@@ -511,8 +516,6 @@ interface LegacyListenerEntry {
   initialTimer?: ReturnType<typeof setTimeout>;
 }
 
-const legacyColls = new WeakMap<Connection, Collection<HassEntityStates>>();
-
 const createLegacyEntityStatesColl = (
   conn: Connection,
   entry: InternalStoreEntry,
@@ -520,18 +523,21 @@ const createLegacyEntityStatesColl = (
   const { store } = entry;
   const listeners = new Set<LegacyListenerEntry>();
   let current: HassEntityStates | undefined;
+  let currentVersion = -1;
   let cached: HassEntityStates | undefined;
   let cachedVersion = -1;
   let unsubStore: UnsubscribeFunc | undefined;
 
   return {
     get state() {
-      if (current !== undefined) return current;
       if (!store.ready) {
         cached = undefined;
         return undefined as unknown as HassEntityStates;
       }
       const ver = entry.getVersion();
+      if (current !== undefined && currentVersion === ver) {
+        return current;
+      }
       if (cached === undefined || cachedVersion !== ver) {
         cached = mapToRecord(store.states);
         cachedVersion = ver;
@@ -551,6 +557,7 @@ const createLegacyEntityStatesColl = (
         unsubStore = store.subscribe((states, change) => {
           cached = undefined;
           const record = (current = toRecord(states, current, change));
+          currentVersion = entry.getVersion();
           for (const item of [...listeners]) {
             if (!listeners.has(item)) continue;
             clearTimeout(item.initialTimer);
@@ -577,6 +584,7 @@ const createLegacyEntityStatesColl = (
           unsubStore?.();
           unsubStore = undefined;
           current = undefined;
+          currentVersion = -1;
           cached = undefined;
         }
       };
@@ -593,10 +601,12 @@ export const entityStatesColl = (
   options?: EntityStatesCollectionOptions,
 ): Collection<HassEntityStates> => {
   const entry = getInternalEntityStatesStore(conn, options);
-  let coll = legacyColls.get(conn);
+  const connRecord = conn as unknown as Record<string, unknown>;
+  let coll = connRecord[LEGACY_COLL_KEY] as
+    Collection<HassEntityStates> | undefined;
   if (!coll) {
     coll = createLegacyEntityStatesColl(conn, entry);
-    legacyColls.set(conn, coll);
+    connRecord[LEGACY_COLL_KEY] = coll;
   }
   return coll;
 };

@@ -123,6 +123,27 @@ describe("getEntityStatesStore legacy (< 2022.4)", () => {
     });
     assert.strictEqual(store.states.get("sensor.fresh"), refreshed);
   });
+
+  it("ignores a stale legacy refresh() that resolves after teardown", async () => {
+    const { store, unsub } = record(conn);
+    await tick();
+    assert.strictEqual(store.ready, true);
+
+    let resolveFetch!: (val: unknown) => void;
+    conn.sendMessagePromise = () =>
+      new Promise((resolve) => {
+        resolveFetch = resolve;
+      });
+    const refreshProm = entityStatesColl(conn).refresh();
+    unsub();
+    conn.fireEvent("disconnected");
+    assert.strictEqual(store.ready, false);
+
+    resolveFetch([MOCK_LIGHT]);
+    await refreshProm;
+    assert.strictEqual(store.ready, false);
+    assert.strictEqual(store.states.size, 0);
+  });
 });
 
 describe("getEntityStatesStore", () => {
@@ -137,8 +158,12 @@ describe("getEntityStatesStore", () => {
     conn.fireEvent("disconnected");
   });
 
-  it("caches one store per connection", () => {
-    assert.strictEqual(getEntityStatesStore(conn), getEntityStatesStore(conn));
+  it("caches one store per connection on the connection object", () => {
+    const store = getEntityStatesStore(conn);
+    assert.strictEqual(store, getEntityStatesStore(conn));
+    assert.ok("_entStore" in conn);
+    assert.strictEqual(entityStatesColl(conn), entityStatesColl(conn));
+    assert.ok("_ent" in conn);
   });
 
   it("publishes every message by default, including on -> off -> on in one task", () => {
@@ -658,6 +683,8 @@ describe("subscribeEntityStates (deprecated wrapper)", () => {
     conn.mockEvent("subscribe_entities", {
       a: { "switch.ac": modernEntity("off", 2) },
     });
+    // coll.state reflects batched updates before the microtask flush too.
+    assert.strictEqual(coll.state["switch.ac"].state, "off");
     await 0;
     assert.deepStrictEqual(storeCalls, [1, 2]);
     assert.strictEqual(legacyCalls.length, 1);
@@ -666,6 +693,30 @@ describe("subscribeEntityStates (deprecated wrapper)", () => {
     assert.strictEqual(cachedAfter["switch.ac"].state, "off");
     assert.notStrictEqual(cachedAfter, cachedBefore);
     assert.strictEqual(coll.state, cachedAfter);
+  });
+
+  it("reflects batched updates on coll.state before flush when legacy listener is active", async () => {
+    const snapshots: Record<string, any>[] = [];
+    subscribeEntityStates(conn, (states) => snapshots.push(states), {
+      batchUpdates: true,
+    });
+    const coll = entityStatesColl(conn);
+
+    conn.mockEvent("subscribe_entities", {
+      a: { "light.kitchen": modernEntity("on", 1) },
+    });
+    await 0;
+    assert.strictEqual(snapshots.length, 1);
+    assert.strictEqual(coll.state, snapshots[0]);
+
+    conn.mockEvent("subscribe_entities", {
+      c: { "light.kitchen": { "+": { s: "off", lc: 2 } } },
+    });
+    assert.strictEqual(snapshots.length, 1);
+    assert.strictEqual(coll.state["light.kitchen"].state, "off");
+    await 0;
+    assert.strictEqual(snapshots.length, 2);
+    assert.strictEqual(coll.state, snapshots[1]);
   });
 
   it("handles unsubscribe + resubscribe and throwing listeners in legacy wrapper", async () => {
