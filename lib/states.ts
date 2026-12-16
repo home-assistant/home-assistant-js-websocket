@@ -188,18 +188,23 @@ interface ListenerEntry {
   initialTimer?: ReturnType<typeof setTimeout>;
 }
 
-const stores = new WeakMap<
-  Connection,
-  { store: EntityStatesStore; batchUpdates: boolean }
->();
+interface InternalStoreEntry {
+  store: EntityStatesStore;
+  batchUpdates: boolean;
+  getVersion: () => number;
+  refreshLegacy: () => Promise<void>;
+}
+
+const stores = new WeakMap<Connection, InternalStoreEntry>();
 
 const createEntityStatesStore = (
   conn: Connection,
   batchUpdates: boolean,
-): EntityStatesStore => {
+): InternalStoreEntry => {
   const states = new Map<string, HassEntityState>();
   const listeners = new Set<ListenerEntry>();
   let ready = false;
+  let version = 0;
   let generation = 0;
   let replaceNext = true;
   let batchReplace = false;
@@ -247,6 +252,7 @@ const createEntityStatesStore = (
     replaceNext = false;
     states.clear();
     ready = true;
+    version++;
     batchReplace = true;
     if (batchChanged.size) batchChanged = new Map();
   };
@@ -256,6 +262,7 @@ const createEntityStatesStore = (
       batchChanged.set(entityId, states.get(entityId));
     }
     states.set(entityId, next);
+    version++;
   };
 
   const remove = (entityId: string) => {
@@ -268,6 +275,7 @@ const createEntityStatesStore = (
       }
     }
     states.delete(entityId);
+    version++;
   };
 
   const applyUpdates = (updates: StatesUpdates) => {
@@ -303,6 +311,15 @@ const createEntityStatesStore = (
   const markReplace = () => {
     replaceNext = true;
   };
+
+  const refreshLegacy = () =>
+    getStates(conn).then((result) => {
+      beginReplace();
+      for (const state of result) {
+        states.set(state.entity_id, state);
+      }
+      publish();
+    });
 
   const legacySubscribeUpdates = async (gen: number) => {
     const fetchStates = () =>
@@ -370,6 +387,7 @@ const createEntityStatesStore = (
     conn.removeEventListener("disconnected", handleDisconnect);
     states.clear();
     ready = false;
+    version++;
     batchReplace = false;
     if (batchChanged.size) batchChanged = new Map();
   };
@@ -381,7 +399,7 @@ const createEntityStatesStore = (
     }
   };
 
-  return {
+  const store: EntityStatesStore = {
     states,
     get ready() {
       return ready;
@@ -420,19 +438,23 @@ const createEntityStatesStore = (
       };
     },
   };
+
+  return {
+    store,
+    batchUpdates,
+    getVersion: () => version,
+    refreshLegacy,
+  };
 };
 
-export const getEntityStatesStore = (
+const getInternalEntityStatesStore = (
   conn: Connection,
   options?: EntityStatesStoreOptions,
-): EntityStatesStore => {
+): InternalStoreEntry => {
   let entry = stores.get(conn);
   if (!entry) {
     const batchUpdates = options?.batchUpdates ?? false;
-    entry = {
-      store: createEntityStatesStore(conn, batchUpdates),
-      batchUpdates,
-    };
+    entry = createEntityStatesStore(conn, batchUpdates);
     stores.set(conn, entry);
   } else if (
     options?.batchUpdates !== undefined &&
@@ -442,8 +464,13 @@ export const getEntityStatesStore = (
       `Entity states store already exists with batchUpdates: ${entry.batchUpdates}, ignoring batchUpdates: ${options.batchUpdates}`,
     );
   }
-  return entry.store;
+  return entry;
 };
+
+export const getEntityStatesStore = (
+  conn: Connection,
+  options?: EntityStatesStoreOptions,
+): EntityStatesStore => getInternalEntityStatesStore(conn, options).store;
 
 // Above V8's fast-properties limit (1,020 keys), plain objects drop into
 // dictionary mode where rebuilding from the Map beats spreading the old record.
@@ -487,27 +514,42 @@ interface LegacyListenerEntry {
 const legacyColls = new WeakMap<Connection, Collection<HassEntityStates>>();
 
 const createLegacyEntityStatesColl = (
-  store: EntityStatesStore,
+  conn: Connection,
+  entry: InternalStoreEntry,
 ): Collection<HassEntityStates> => {
+  const { store } = entry;
   const listeners = new Set<LegacyListenerEntry>();
   let current: HassEntityStates | undefined;
+  let cached: HassEntityStates | undefined;
+  let cachedVersion = -1;
   let unsubStore: UnsubscribeFunc | undefined;
 
   return {
     get state() {
-      return (current ??
-        (store.ready
-          ? mapToRecord(store.states)
-          : undefined)) as HassEntityStates;
+      if (current !== undefined) return current;
+      if (!store.ready) {
+        cached = undefined;
+        return undefined as unknown as HassEntityStates;
+      }
+      const ver = entry.getVersion();
+      if (cached === undefined || cachedVersion !== ver) {
+        cached = mapToRecord(store.states);
+        cachedVersion = ver;
+      }
+      return cached;
     },
     refresh() {
-      throw new Error("Collection does not support refresh");
+      if (atLeastHaVersion(conn.haVersion, 2022, 4, 0)) {
+        throw new Error("Collection does not support refresh");
+      }
+      return entry.refreshLegacy();
     },
     subscribe(listener) {
-      const entry: LegacyListenerEntry = { listener };
-      listeners.add(entry);
+      const listenerEntry: LegacyListenerEntry = { listener };
+      listeners.add(listenerEntry);
       if (listeners.size === 1) {
         unsubStore = store.subscribe((states, change) => {
+          cached = undefined;
           const record = (current = toRecord(states, current, change));
           for (const item of [...listeners]) {
             if (!listeners.has(item)) continue;
@@ -521,20 +563,21 @@ const createLegacyEntityStatesColl = (
           }
         });
       } else if (current !== undefined) {
-        entry.initialTimer = setTimeout(() => {
-          entry.initialTimer = undefined;
-          if (current !== undefined && listeners.has(entry)) {
+        listenerEntry.initialTimer = setTimeout(() => {
+          listenerEntry.initialTimer = undefined;
+          if (current !== undefined && listeners.has(listenerEntry)) {
             listener(current);
           }
         }, 0);
       }
       return () => {
-        if (!listeners.delete(entry)) return;
-        clearTimeout(entry.initialTimer);
+        if (!listeners.delete(listenerEntry)) return;
+        clearTimeout(listenerEntry.initialTimer);
         if (!listeners.size) {
           unsubStore?.();
           unsubStore = undefined;
           current = undefined;
+          cached = undefined;
         }
       };
     },
@@ -549,10 +592,10 @@ export const entityStatesColl = (
   conn: Connection,
   options?: EntityStatesCollectionOptions,
 ): Collection<HassEntityStates> => {
-  const store = getEntityStatesStore(conn, options);
+  const entry = getInternalEntityStatesStore(conn, options);
   let coll = legacyColls.get(conn);
   if (!coll) {
-    coll = createLegacyEntityStatesColl(store);
+    coll = createLegacyEntityStatesColl(conn, entry);
     legacyColls.set(conn, coll);
   }
   return coll;

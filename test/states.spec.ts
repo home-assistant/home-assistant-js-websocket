@@ -112,6 +112,16 @@ describe("getEntityStatesStore legacy (< 2022.4)", () => {
         ids: ["light.kitchen"],
       },
     ]);
+
+    const refreshed = { entity_id: "sensor.fresh", state: "42" };
+    conn.mockResponse("get_states", [refreshed]);
+    await entityStatesColl(conn).refresh();
+    assert.deepStrictEqual(calls[calls.length - 1], {
+      replace: true,
+      changed: new Map(),
+      ids: ["sensor.fresh"],
+    });
+    assert.strictEqual(store.states.get("sensor.fresh"), refreshed);
   });
 });
 
@@ -613,10 +623,14 @@ describe("subscribeEntityStates (deprecated wrapper)", () => {
     await 0;
     assert.deepStrictEqual(storeCalls, [1]);
 
-    // coll.state works even when only store listeners are active.
-    assert.deepStrictEqual(entityStatesColl(conn).state, {
+    // coll.state works even when only store listeners are active, and caches
+    // the built record until the next store change.
+    const coll = entityStatesColl(conn);
+    const cachedBefore = coll.state;
+    assert.deepStrictEqual(cachedBefore, {
       "light.kitchen": modernState("light.kitchen", "on", 1),
     });
+    assert.strictEqual(coll.state, cachedBefore);
 
     const legacyCalls: Record<string, any>[] = [];
     const unsubLegacy = subscribeEntityStates(
@@ -648,7 +662,10 @@ describe("subscribeEntityStates (deprecated wrapper)", () => {
     assert.deepStrictEqual(storeCalls, [1, 2]);
     assert.strictEqual(legacyCalls.length, 1);
     assert.strictEqual(store.states.size, 2);
-    assert.strictEqual(entityStatesColl(conn).state["switch.ac"].state, "off");
+    const cachedAfter = coll.state;
+    assert.strictEqual(cachedAfter["switch.ac"].state, "off");
+    assert.notStrictEqual(cachedAfter, cachedBefore);
+    assert.strictEqual(coll.state, cachedAfter);
   });
 
   it("handles unsubscribe + resubscribe and throwing listeners in legacy wrapper", async () => {
