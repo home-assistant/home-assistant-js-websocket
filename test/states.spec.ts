@@ -417,26 +417,34 @@ describe("getEntityStatesStore", () => {
     assert.strictEqual(first.calls.length, 1);
   });
 
-  it("delivers the initial replace to a late subscriber before any diff", async () => {
+  it("delivers initial replace to a late subscriber on the next message and diffs after", async () => {
     const first = record(conn);
     conn.mockEvent("subscribe_entities", {
       a: { "light.kitchen": modernEntity("on", 1) },
     });
-    await 0;
 
     const late = record(conn);
     conn.mockEvent("subscribe_entities", {
-      c: { "light.kitchen": { "+": { s: "off" } } },
+      c: { "light.kitchen": { "+": { s: "off", lc: 2 } } },
     });
-    await 0;
-    assert.strictEqual(late.calls.length, 0);
-    assert.strictEqual(first.calls.length, 2);
+    const offState = late.store.states.get("light.kitchen");
+    conn.mockEvent("subscribe_entities", {
+      c: { "light.kitchen": { "+": { s: "on", lc: 3 } } },
+    });
 
-    await tick();
+    assert.strictEqual(first.calls.length, 3);
     assert.deepStrictEqual(late.calls, [
       { replace: true, changed: new Map(), ids: ["light.kitchen"] },
+      {
+        replace: false,
+        changed: new Map([["light.kitchen", offState]]),
+        ids: ["light.kitchen"],
+      },
     ]);
-    assert.strictEqual(late.store.states.get("light.kitchen")!.state, "off");
+
+    // The cancelled initialTimer must not deliver a duplicate replace.
+    await tick();
+    assert.strictEqual(late.calls.length, 2);
   });
 
   it("does not duplicate replace for a subscriber joining during a pending snapshot", async () => {

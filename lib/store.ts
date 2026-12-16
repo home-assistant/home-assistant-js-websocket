@@ -14,7 +14,7 @@ type BoundAction<State> = (...args: any[]) => void;
 export type Store<State> = {
   state: State | undefined;
   action(action: Action<State>): BoundAction<State>;
-  setState(update: Partial<State>, overwrite?: boolean): void;
+  setState(update: Partial<State>, overwrite?: boolean, notify?: boolean): void;
   clearState(): void;
   subscribe(listener: Listener<State>): UnsubscribeFunc;
 };
@@ -34,8 +34,15 @@ export const createStore = <State>(state?: State): Store<State> => {
     listeners = out;
   }
 
-  function setState(update: Partial<State>, overwrite: boolean): void {
+  function setState(
+    update: Partial<State>,
+    overwrite: boolean,
+    notify = true,
+  ): void {
     state = overwrite ? (update as State) : { ...state!, ...update };
+    if (!notify) {
+      return;
+    }
     let currentListeners = listeners;
     for (let i = 0; i < currentListeners.length; i++) {
       currentListeners[i](state);

@@ -224,14 +224,15 @@ const createEntityStatesStore = (
     batchReplace = false;
     for (const entry of [...listeners]) {
       if (!listeners.has(entry)) continue;
+      let entryChange = change;
       if (!entry.initialized) {
-        if (!change.replace) continue;
         clearTimeout(entry.initialTimer);
         entry.initialTimer = undefined;
         entry.initialized = true;
+        entryChange = { replace: true, changed: EMPTY_MAP };
       }
       try {
-        entry.listener(states, change);
+        entry.listener(states, entryChange);
       } catch (err) {
         Promise.reject(err);
       }
