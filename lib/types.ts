@@ -64,6 +64,7 @@ export type HassConfig = {
   state: "NOT_RUNNING" | "STARTING" | "RUNNING" | "STOPPING" | "FINAL_WRITE";
   external_url: string | null;
   internal_url: string | null;
+  prefer_internal_url?: boolean;
   currency: string;
   country: string | null;
   language: string;
