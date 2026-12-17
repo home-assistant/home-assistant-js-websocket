@@ -34,7 +34,7 @@ To initialize a connection, you need an authentication token for the instance th
 import {
   getAuth,
   createConnection,
-  subscribeEntityStates,
+  getEntityStatesStore,
   ERR_HASS_HOST_REQUIRED,
 } from "home-assistant-js-websocket";
 
@@ -57,7 +57,7 @@ async function connect() {
     }
   }
   const connection = await createConnection({ auth });
-  subscribeEntityStates(connection, (ent) => console.log(ent));
+  getEntityStatesStore(connection).subscribe((states) => console.log(states));
 }
 
 connect();
@@ -112,12 +112,12 @@ You need to either provide `auth` or `createSocket` as options to createConnecti
 createConnection({ auth });
 ```
 
-| Option         | Description                                                                                                                                                                                      |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| auth           | Auth object to use to create a connection.                                                                                                                                                       |
-| createSocket   | Override the createSocket method with your own. `(options) => Promise<WebSocket>`. Needs to return a connection that is already authenticated.                                                   |
-| setupRetry     | Number of times to retry initial connection when it fails. Set to -1 for infinite retries. Default is 0 (no retries)                                                                             |
-| connectTimeout | Milliseconds to wait for a socket to open before closing it, after which the retry policy above applies. Only used by the built-in createSocket. Set to 0 to wait indefinitely. Default is 10000 |
+| Option         | Description                                                                                                                                                                                                                                                                          |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| auth           | Auth object to use to create a connection.                                                                                                                                                                                                                                           |
+| createSocket   | Override the createSocket method with your own. `(options) => Promise<HaWebSocket>`. Needs to return a socket that is already authenticated, with `haVersion` set to the `ha_version` of the `auth_ok` message. The library uses it to check which commands Home Assistant supports. |
+| setupRetry     | Number of times to retry initial connection when it fails. Set to -1 for infinite retries. Default is 0 (no retries)                                                                                                                                                                 |
+| connectTimeout | Milliseconds to wait for a socket to open before closing it, after which the retry policy above applies. Only used by the built-in createSocket. Set to 0 to wait indefinitely. Default is 10000                                                                                     |
 
 Currently the following error codes can be raised by createConnection:
 
@@ -208,28 +208,38 @@ conn.removeEventListener("ready", eventHandler);
 
 ### Entity states
 
-You can subscribe to the entity states of Home Assistant. Your callback will be called when the states are first loaded and on every change to the state of any entity after that. The callback will be called with a single object that contains the states keyed by entity_id. (`subscribeEntities` and `entitiesColl` remain available as deprecated aliases.)
+`getEntityStatesStore(conn)` returns the entity states store for a connection. It holds a single `Map` of entity states keyed by `entity_id`. The library updates this `Map` in place as messages arrive. The state objects in it are never changed; an update replaces the object.
 
-The function `subscribeEntityStates` will return an unsubscribe function.
+Listeners are called with the `Map` and a description of the change:
 
-```javascript
-import { subscribeEntityStates } from "home-assistant-js-websocket";
+- `replace: true`: the initial snapshot or a reconnect replaced all states.
+- `changed`: the entities changed in this update, mapped to their previous state, or `undefined` if they were added. If `states.has(entityId)` is false, the entity was removed.
 
-// conn is the connection from earlier.
-subscribeEntityStates(conn, (states) => console.log("New states!", states));
-```
+`subscribe` returns an unsubscribe function. A listener that subscribes after the states have loaded is called with `replace: true` shortly after subscribing.
 
-You can also import the collection:
+By default, listeners are called for every state message. Pass `{ batchUpdates: true }` to apply all messages handled before the next microtask (in browsers, one websocket frame) and notify listeners once for them. A batched listener can miss a change that is undone within the same batch, like a light that turns off and on again. `store.states` is still updated for every message. The option only applies when the store is created, so pass it on the first call for a connection.
 
 ```javascript
-import { entityStatesColl } from "home-assistant-js-websocket";
+import { getEntityStatesStore } from "home-assistant-js-websocket";
 
 // conn is the connection from earlier.
-const coll = entityStatesColl(conn);
-console.log(coll.state);
-await coll.refresh();
-coll.subscribe((states) => console.log(states));
+const store = getEntityStatesStore(conn, { batchUpdates: true });
+
+const unsub = store.subscribe((states, { replace, changed }) => {
+  if (replace) {
+    console.log("All states", states);
+    return;
+  }
+  for (const [entityId, oldState] of changed) {
+    console.log(entityId, oldState, states.get(entityId));
+  }
+});
+
+// store.states is always current, and store.ready is true once loaded.
+console.log(store.ready, store.states.get("light.kitchen"));
 ```
+
+`subscribeEntityStates`, `entityStatesColl`, `subscribeEntities`, and `entitiesColl` remain available as deprecated wrappers on top of `getEntityStatesStore`. They only maintain plain state objects while they have active subscribers, and reading `coll.state` reflects the latest store state on demand.
 
 ### Config
 
@@ -443,7 +453,7 @@ You will need to create your own auth object if you want to use this library wit
 import {
   Auth,
   createConnection,
-  subscribeEntityStates,
+  getEntityStatesStore,
   createLongLivedTokenAuth,
 } from "home-assistant-js-websocket";
 
@@ -454,7 +464,7 @@ import {
   );
 
   const connection = await createConnection({ auth });
-  subscribeEntityStates(connection, (entities) => console.log(entities));
+  getEntityStatesStore(connection).subscribe((states) => console.log(states));
 })();
 ```
 

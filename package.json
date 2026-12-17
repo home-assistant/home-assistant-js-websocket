@@ -2,7 +2,7 @@
   "name": "home-assistant-js-websocket",
   "type": "module",
   "sideEffects": false,
-  "version": "9.9.0",
+  "version": "9.11.0",
   "description": "Home Assistant websocket client",
   "source": "lib/index.ts",
   "types": "dist/index.d.ts",
@@ -16,7 +16,8 @@
     },
     "./haws.cjs": "./dist/haws.cjs",
     "./haws.umd.js": "./dist/haws.umd.js",
-    "./dist/*": "./dist/*"
+    "./dist/*": "./dist/*",
+    "./package.json": "./package.json"
   },
   "repository": {
     "url": "https://github.com/home-assistant/home-assistant-js-websocket.git",
@@ -51,5 +52,5 @@
       "prettier --write"
     ]
   },
-  "packageManager": "yarn@4.18.1"
+  "packageManager": "yarn@4.19.0"
 }

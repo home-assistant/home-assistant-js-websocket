@@ -14,7 +14,7 @@
         getUser,
         callService,
         createConnection,
-        subscribeEntities,
+        getEntityStatesStore,
         ERR_HASS_HOST_REQUIRED,
       } from "./dist/index.js";
 
@@ -79,8 +79,8 @@
           console.log("Sleeping");
           await new Promise((resolve) => setTimeout(resolve, 4000));
         }
-        unsubEntities = subscribeEntities(connection, (entities) =>
-          renderEntities(connection, entities),
+        unsubEntities = getEntityStatesStore(connection).subscribe((states) =>
+          renderEntities(connection, Object.fromEntries(states)),
         );
       };
 
