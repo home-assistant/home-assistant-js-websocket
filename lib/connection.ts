@@ -13,6 +13,10 @@ import { HaWebSocket } from "./socket.js";
 import type { Auth } from "./auth.js";
 
 const DEBUG = false;
+// Each invalid JSON frame delays the next reconnect by this much more, up to
+// the reset time. A connection this long without invalid JSON resets the delay.
+const INVALID_JSON_DELAY_STEP_MS = 5000;
+const INVALID_JSON_RESET_MS = 60000;
 
 const connectionLost = () =>
   messages.error(ERR_CONNECTION_LOST, "Connection lost");
@@ -114,6 +118,12 @@ export class Connection {
 
   // Set when reconnecting stopped on invalid auth, nothing will connect anymore.
   private _reconnectFailed = false;
+
+  // Invalid JSON may come back on every connection, so each one delays the
+  // next reconnect more. The reset window starts at the last invalid frame or
+  // the reconnect after it, so a long reconnect delay doesn't count towards it.
+  private _invalidJsonCount = 0;
+  private _invalidJsonQuietSince = 0;
 
   socket?: HaWebSocket;
   /**
@@ -431,9 +441,23 @@ export class Connection {
   }
 
   private _handleMessage = (event: MessageEvent) => {
-    let messageGroup: WebSocketResponse | WebSocketResponse[] = JSON.parse(
-      event.data,
-    );
+    if (
+      this._invalidJsonCount > 0 &&
+      Date.now() - this._invalidJsonQuietSince > INVALID_JSON_RESET_MS
+    ) {
+      this._invalidJsonCount = 0;
+    }
+    let messageGroup: WebSocketResponse | WebSocketResponse[];
+    try {
+      messageGroup = JSON.parse(event.data);
+    } catch (err) {
+      // A reply may be lost, so reconnect to settle the commands waiting on it.
+      this._invalidJsonCount++;
+      this._invalidJsonQuietSince = Date.now();
+      console.error("Received invalid JSON, reconnecting", err);
+      this.reconnect(true);
+      return;
+    }
 
     if (!Array.isArray(messageGroup)) {
       messageGroup = [messageGroup];
@@ -532,7 +556,7 @@ export class Connection {
     // Disable setupRetry, we control it here with auto-backoff
     const options = { ...this.options, setupRetry: 0 };
 
-    const reconnect = (tries: number) => {
+    const reconnect = (tries: number, delay?: number) => {
       setTimeout(
         async () => {
           if (this.closeRequested) {
@@ -565,9 +589,10 @@ export class Connection {
             this._rejectWaiting();
             return;
           }
+          this._invalidJsonQuietSince = Date.now();
           this._setSocket(socket);
         },
-        Math.min(tries, 5) * 1000,
+        delay ?? Math.min(tries, 5) * 1000,
       );
     };
 
@@ -583,7 +608,13 @@ export class Connection {
       this._queuedMessages = [];
     }
 
-    reconnect(0);
+    reconnect(
+      0,
+      Math.min(
+        Math.max(this._invalidJsonCount - 1, 0) * INVALID_JSON_DELAY_STEP_MS,
+        INVALID_JSON_RESET_MS,
+      ),
+    );
   };
 
   private get _isUsable() {
